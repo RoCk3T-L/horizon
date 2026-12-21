@@ -1,96 +1,98 @@
 # Horizon
 
-GTA VI 的载具调校菜单，以独立 ASI 插件形式运行。
+**English** | [简体中文](README.zh-CN.md)
 
-游戏中按 **F11** 打开调校界面，实时修改当前驾驶载具的动力、极速、操控、姿态与引擎声音，并按车型保存调校方案。
+Vehicle tuning menu for GTA VI, shipped as a standalone ASI plugin.
 
-> **适用版本**：GTA VI build 1.0.2.1（Xbox Series X|S）。
-> 菜单调用的原生函数按该 build 的偏移定位并逐项校验，其他版本无法工作。
+Press **F11** in game to open the tuning screen and adjust the car you are driving — power, top speed, handling, stance and engine sound — live, with tunes saved per car model.
 
-## 功能
+> **Supported build**: GTA VI 1.0.2.1 (Xbox Series X|S).
+> Every native the menu calls is located by its offset in that build and verified before use; other builds will not work.
 
-| 项目 | 说明 |
+## Features
+
+| Item | Description |
 |---|---|
-| Engine power | 引擎功率：马力或倍率 |
-| Top speed | 极速上限 |
-| Cam (idle lope) | 凸轮怠速，挺杆声 |
-| Engine sound | 引擎音效，可换装其他车的声音或保留原车 |
-| Car volume | 车辆音量 |
-| Handling | 操控手感 |
-| Wheels | 轮毂与车轮 |
-| Stance | 车身姿态 |
-| Saved tunes | 按车型保存/读取调校方案 |
-| Reset to stock | 一键还原原厂设置 |
+| Engine power | Horsepower or a multiplier |
+| Top speed | Raise the speed cap |
+| Cam (idle lope) | Cam profile and idle lope |
+| Engine sound | Swap in another car's engine sound, or keep your own |
+| Car volume | Loudness of the car |
+| Handling | Handling feel |
+| Wheels | Rims and wheels |
+| Stance | Ride height and stance |
+| Saved tunes | Save and load tunes per car model |
+| Reset to stock | Restore the stock setup in one step |
 
-## 安装
+## Install
 
-1. 游戏需具备 `.asi` 加载环境（ASI loader，或所用 layer 的 `mods` 目录）
-2. 将 `Horizon.asi` 放入该 `mods` 目录
-3. 启动游戏，进入载具后按 **F11**
+1. The game needs an environment that loads `.asi` files (an ASI loader, or the layer's `mods` folder).
+2. Put `Horizon.asi` into that `mods` folder.
+3. Launch the game, get into a vehicle, press **F11**.
 
-插件不需要宿主 layer 本身：游戏映像、输入与叠绘都由自身完成。
+The plugin does not need the host layer itself: the game image, input and overlay are all handled in-process.
 
-## 操作
+## Controls
 
-| 按键 | 键盘 | 手柄 | 作用 |
+| Action | Keyboard | Gamepad | Effect |
 |---|---|---|---|
-| 上下 | `↑` `↓` | 十字键 / 左摇杆 | 移动光标 |
-| 左右 | `←` `→` | 十字键 / 左摇杆 | 调整数值 / 翻页 |
-| 切换区块 | `Tab` / `Shift+Tab` | — | 切换调校分区 |
-| 确认 | `Enter` | `A` | 进入 / 确认 |
-| 返回 | `Esc` / `Backspace` | `B` | 返回上一级 |
-| 关闭 | `F11` | — | 收起菜单 |
+| Up / down | `↑` `↓` | D-pad / left stick | Move the cursor |
+| Left / right | `←` `→` | D-pad / left stick | Adjust a value / turn the page |
+| Switch section | `Tab` / `Shift+Tab` | — | Next / previous tuning section |
+| Confirm | `Enter` | `A` | Enter / confirm |
+| Back | `Esc` / `Backspace` | `B` | Up one level |
+| Hide | `F11` | — | Close the menu |
 
-菜单展开期间，游戏本身不接收键盘与手柄输入。
+While the menu is open, the game itself receives no keyboard or gamepad input.
 
-## 构建
+## Building
 
-环境要求：
+Requirements:
 
 - Windows
-- Rust 1.88 或更新（edition 2024）
-- DXC：优先取环境变量 `DXC` 指定的路径，其次取 `Windows Kits\10\bin\<最新版本>\x64\dxc.exe`（Windows SDK 自带），最后回退到 `PATH` 中的 `dxc`
+- Rust 1.88 or newer (edition 2024)
+- DXC: the path named by the `DXC` environment variable first, else `Windows Kits\10\bin\<newest>\x64\dxc.exe` (shipped with the Windows SDK), else `dxc` on `PATH`
 
 ```powershell
 cargo build --release
 ```
 
-产物为 `target/release/horizon.dll`，重命名为 `Horizon.asi` 后放入 `mods` 目录即可。
+The output is `target/release/horizon.dll`; rename it to `Horizon.asi` and drop it into the `mods` folder.
 
-构建期由 `build.rs` 调用 DXC 把 `src/fui/fui.hlsl` 编译成 DXIL；`.cargo/config.toml` 固定了静态 CRT（`+crt-static`），成品不依赖额外运行库。
+`build.rs` compiles `src/fui/fui.hlsl` to DXIL with DXC at build time, and `.cargo/config.toml` pins the static CRT (`+crt-static`), so the result needs no extra runtime.
 
-## 配置
+## Configuration
 
-| 环境变量 | 说明 |
+| Environment variable | Effect |
 |---|---|
-| `LARP_VEH_MENU=0` | 关闭调校菜单 |
+| `LARP_VEH_MENU=0` | Turns the tuning menu off |
 
-## 日志
+## Logging
 
-优先写入游戏目录下的 `horizon-asi.log`；不可写时退到 `%LOCALAPPDATA%\horizon\horizon-asi.log`。
+Written to `horizon-asi.log` next to the game; if that is not writable, to `%LOCALAPPDATA%\horizon\horizon-asi.log`.
 
 ## Credits
 
-本项目源自 **REDLINE**，作者 [jackonick](https://github.com/jackonick)：
+This project is derived from **REDLINE** by [jackonick](https://github.com/jackonick):
 **https://github.com/jackonick/redline-menu**
 
-直接复用自 REDLINE（GPL-3.0-or-later）的部分：
+Reused as-is from REDLINE (GPL-3.0-or-later):
 
-- `vehmenu` — 调校菜单
-- `horizon_tune` — 调校数据与文案
-- `fstyle`、`fui` — 界面样式与绘制（含 HLSL 着色器）
-- `bench_route` 及其子模块（`handling`、`wheels`、`stance`、`smoke`、`carvol`、`enginesnd`、`drift`）— 游戏侧原生调用
+- `vehmenu` — the tuning menu
+- `horizon_tune` — tune data and strings
+- `fstyle`, `fui` — interface style and drawing (including the HLSL shaders)
+- `bench_route` and its submodules (`handling`, `wheels`, `stance`, `smoke`, `carvol`, `enginesnd`, `drift`) — the game-side native calls
 
-本插件自行实现的部分：
+Written for this plugin:
 
-- `title` — 在进程内定位游戏映像，不依赖 loader 传入
-- `input` — 低级键盘钩子，替代 layer 的 gameinput 钩子
-- `overlay` — 在 layer 的交换链上叠绘
+- `title` — finds the game image in-process instead of being handed it by the loader
+- `input` — a low-level keyboard hook in place of the layer's gameinput hook
+- `overlay` — draws over the layer's swap chain
 
-游戏中定位原生函数处理器的思路参考 **ViceHook**（MIT）。
+The approach to locating native handlers in the game follows **ViceHook** (MIT).
 
-## 许可
+## License
 
-GPL-3.0-or-later，全文见 [LICENSE.txt](LICENSE.txt)。
+GPL-3.0-or-later; the full text is in [LICENSE.txt](LICENSE.txt).
 
-作为 REDLINE 的衍生作品，本项目同样以 GPL-3.0 发布；分发时请保留许可与上述致谢。
+As a derivative of REDLINE, this project is released under GPL-3.0 as well; keep the license and the credits above when redistributing.
