@@ -6,6 +6,8 @@ Vehicle tuning menu for GTA VI, shipped as a standalone ASI plugin.
 
 Press **F4** in game to open the tuning screen and adjust the car you are driving — power, top speed, handling, stance and engine sound — live, with tunes saved per car model. The key is configurable: set `HORIZON_MENU_KEY` to use another one.
 
+The last section, **Settings**, switches the interface language while the game runs (English, Simplified Chinese, Russian, German, French, Spanish, Brazilian Portuguese); the pick is kept in the tunes file for the next start.
+
 > **Supported build**: GTA VI 1.0.2.1 (Xbox Series X|S).
 > Every native the menu calls is located by its offset in that build and verified before use; other builds will not work.
 
@@ -71,6 +73,7 @@ The output is `target/release/horizon.dll`; rename it to `Horizon.asi` and drop 
 | Environment variable | Effect |
 |---|---|
 | `HORIZON_MENU_KEY` | The key that opens the menu, `F4` by default. Accepts `F1`–`F24`, `INS`, `DEL`, `HOME`, `END`, `PGUP`, `PGDN`, `TAB`, `SPACE`, a letter or a digit, or a raw virtual-key code such as `0x73`. Read at start-up |
+| `HORIZON_LANG` | The interface language: `en`, `zh-CN`, `ru`, `de`, `fr`, `es`, `pt-BR`. Overrides the pick kept by the Settings section; without either, the system's UI language is used when it is one of these, else English |
 | `LARP_DATA_DIR` | Set by the host layer (VODKA): saved tunes live in `<dir>\horizon\tunes.txt`. Without it, `%LOCALAPPDATA%\horizon\tunes.txt` |
 | `HORIZON_VEH_MENU=0` | Turns the tuning menu off |
 | `HORIZON_NO_OVERLAY=1` | Skips drawing the menu over the frame, leaving the rest of the mod running (for telling a stutter of the draw apart from the rest) |

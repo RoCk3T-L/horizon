@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::bench_route as game;
 use crate::bench_route::handling::{self, Handling};
+use crate::lang::{self, fill};
 
 /// Horsepower: a step, the least as a share of stock, the most.
 pub const HP_STEP: f32 = 25.0;
@@ -77,6 +78,13 @@ fn load() -> State {
             // Always on: the menu has no switches for them any more.
         } else if let Some(v) = line.strip_prefix("smoke=") {
             crate::bench_route::smoke::set_level(v.trim().parse().unwrap_or(0));
+        } else if let Some(v) = line.strip_prefix("lang=") {
+            // Written by the menu's Settings row; HORIZON_LANG still wins when it is set.
+            if std::env::var_os("HORIZON_LANG").is_none()
+                && let Some(l) = crate::lang::from_code(v.trim())
+            {
+                crate::lang::set(l);
+            }
         } else if let Some(rest) = line.strip_prefix("car ") {
             let mut parts = rest.split_whitespace();
             let Some(model) = parts.next().and_then(|m| u64::from_str_radix(m.trim_start_matches("0x"), 16).ok()) else { continue };
@@ -180,10 +188,11 @@ fn write(st: &State) {
     let Some(path) = path() else { return };
     let mut out = String::from("# HORIZON saved tunes: one car model a line (hp: engine power asked; top: mph added)\n");
     out += &format!(
-        "autoload={}\nautosave={}\nsmoke={}\n",
+        "autoload={}\nautosave={}\nsmoke={}\nlang={}\n",
         u8::from(st.autoload),
         u8::from(st.autosave),
-        crate::bench_route::smoke::level()
+        crate::bench_route::smoke::level(),
+        crate::lang::lang().code()
     );
     for (model, s) in &st.saved {
         let hp = s.hp.map_or("-".to_owned(), |h| format!("{h:.0}"));
@@ -373,8 +382,13 @@ pub fn setup() -> Setup {
     with(|st| st.setup)
 }
 
-pub fn car() -> Option<u64> {
-    with(|st| st.car)
+/// Picks the interface language, and keeps it in the tunes file for the next start.
+pub fn set_language(l: crate::lang::Lang) {
+    // Reads the file first (its saved language included), so the pick made here wins.
+    with(|st| {
+        crate::lang::set(l);
+        write(st);
+    });
 }
 
 /// Changes the tune; auto-saved for this car when auto-save is on.
@@ -427,12 +441,13 @@ pub fn reset() {
 
 /// The engine power row's text: "STOCK 412 > 600 HP" and the like.
 pub fn power_text(s: &Setup) -> String {
+    let t = lang::t();
     match (stock_hp(), s.hp) {
-        (Some(stock), Some(hp)) => format!("{stock:.0}  >  {hp:.0} HP"),
-        (Some(stock), None) => format!("{stock:.0} HP"),
-        (None, Some(hp)) => format!("{hp:.0} HP"),
+        (Some(stock), Some(hp)) => fill(t.power_change, &[&format!("{stock:.0}"), &format!("{hp:.0}")]),
+        (Some(stock), None) => fill(t.power, &[&format!("{stock:.0}")]),
+        (None, Some(hp)) => fill(t.power, &[&format!("{hp:.0}")]),
         (None, None) if (s.mult - 1.0).abs() > 1e-3 => format!("x{:.2}", s.mult),
-        (None, None) => "STOCK".to_owned(),
+        (None, None) => t.stock.to_owned(),
     }
 }
 
@@ -447,22 +462,23 @@ pub fn power_share(s: &Setup) -> f32 {
 
 /// A short line for a saved tune.
 pub fn describe(s: &Setup) -> String {
+    let t = lang::t();
     let mut parts = Vec::new();
     match s.hp {
-        Some(hp) => parts.push(format!("{hp:.0} HP")),
+        Some(hp) => parts.push(fill(t.power, &[&format!("{hp:.0}")])),
         None if (s.mult - 1.0).abs() > 1e-3 => parts.push(format!("x{:.2}", s.mult)),
         None => {}
     }
     if s.top_add > 0 {
-        parts.push(format!("+{} MPH", s.top_add));
+        parts.push(fill(t.top_add, &[&s.top_add.to_string()]));
     }
     if s.h != handling::STOCK {
-        parts.push("HANDLING".to_owned());
+        parts.push(t.describe_handling.to_owned());
     }
     if s.stance != [None; 7] || s.wheels != crate::bench_route::wheels::STOCK {
-        parts.push("STANCE".to_owned());
+        parts.push(t.describe_stance.to_owned());
     }
-    if parts.is_empty() { "STOCK".to_owned() } else { parts.join("  ") }
+    if parts.is_empty() { t.stock.to_owned() } else { parts.join("  ") }
 }
 
 /// A handling row (experimental).
@@ -498,32 +514,33 @@ pub enum HRow {
 
 impl HRow {
     pub fn label(self) -> String {
+        let t = lang::t();
         match self {
-            HRow::Grip => "Tire grip".to_owned(),
-            HRow::GripFront => "Tire grip (front axle)".to_owned(),
-            HRow::GripRear => "Tire grip (rear axle)".to_owned(),
-            HRow::Steer => "Steering lock".to_owned(),
-            HRow::Brake => "Brake force".to_owned(),
-            HRow::BrakeBias => "Brake bias".to_owned(),
-            HRow::Handbrake => "Handbrake force".to_owned(),
-            HRow::DriveBias => "Power split".to_owned(),
-            HRow::DrivePreset => "Drive preset".to_owned(),
-            HRow::FrontCoupling => "Front drive coupling".to_owned(),
-            HRow::FrontPreload => "Front drive preload".to_owned(),
-            HRow::FrontLock => "Front drive lock".to_owned(),
-            HRow::FrontAxle => "Front axle drive".to_owned(),
-            HRow::DriveGripFront => "Drive grip (front)".to_owned(),
-            HRow::DriveGripRear => "Drive grip (rear)".to_owned(),
-            HRow::HeightFront => "Ride height (front)".to_owned(),
-            HRow::HeightRear => "Ride height (rear)".to_owned(),
-            HRow::Damping => "Damping (bump & rebound)".to_owned(),
-            HRow::AntiRoll => "Anti-roll bar".to_owned(),
-            HRow::Mass => "Weight".to_owned(),
-            HRow::DownforceFront => "Downforce (front)".to_owned(),
-            HRow::DownforceRear => "Downforce (rear)".to_owned(),
-            HRow::Drag => "Drag".to_owned(),
-            HRow::FinalDrive => "Final drive".to_owned(),
-            HRow::Gear(i) => format!("Gear {} ratio", i + 1),
+            HRow::Grip => t.h_grip.to_owned(),
+            HRow::GripFront => t.h_grip_front.to_owned(),
+            HRow::GripRear => t.h_grip_rear.to_owned(),
+            HRow::Steer => t.h_steer.to_owned(),
+            HRow::Brake => t.h_brake.to_owned(),
+            HRow::BrakeBias => t.h_brake_bias.to_owned(),
+            HRow::Handbrake => t.h_handbrake.to_owned(),
+            HRow::DriveBias => t.h_drive_bias.to_owned(),
+            HRow::DrivePreset => t.h_drive_preset.to_owned(),
+            HRow::FrontCoupling => t.h_front_coupling.to_owned(),
+            HRow::FrontPreload => t.h_front_preload.to_owned(),
+            HRow::FrontLock => t.h_front_lock.to_owned(),
+            HRow::FrontAxle => t.h_front_axle.to_owned(),
+            HRow::DriveGripFront => t.h_drive_grip_front.to_owned(),
+            HRow::DriveGripRear => t.h_drive_grip_rear.to_owned(),
+            HRow::HeightFront => t.h_height_front.to_owned(),
+            HRow::HeightRear => t.h_height_rear.to_owned(),
+            HRow::Damping => t.h_damping.to_owned(),
+            HRow::AntiRoll => t.h_antiroll.to_owned(),
+            HRow::Mass => t.h_mass.to_owned(),
+            HRow::DownforceFront => t.h_downforce_front.to_owned(),
+            HRow::DownforceRear => t.h_downforce_rear.to_owned(),
+            HRow::Drag => t.h_drag.to_owned(),
+            HRow::FinalDrive => t.h_final_drive.to_owned(),
+            HRow::Gear(i) => fill(t.h_gear, &[&(i + 1).to_string()]),
         }
     }
 }
@@ -619,11 +636,12 @@ fn step_height(v: &mut f32, up: bool) {
 }
 
 fn split(front: f32) -> String {
+    let t = lang::t();
     let f = (front * 100.0).round() as u32;
     match f {
-        0 => "RWD".to_owned(),
-        100 => "FWD".to_owned(),
-        _ => format!("AWD {f}/{}", 100 - f),
+        0 => t.rwd.to_owned(),
+        100 => t.fwd.to_owned(),
+        _ => fill(t.awd, &[&f.to_string(), &(100 - f).to_string()]),
     }
 }
 
@@ -640,6 +658,7 @@ fn abs_text(v: Option<f32>, own: f32, lo: f32, hi: f32) -> (String, bool, f32) {
 
 /// A handling row's text, whether it differs from stock, and its bar (0 to 1; below 0 none).
 pub fn handling_text(row: HRow, s: &Setup) -> (String, bool, f32) {
+    let t = lang::t();
     let own = handling::stock();
     let h = &s.h;
     // A multiplier row: its value, whether it differs from the car's own, and where it sits on its scale.
@@ -651,9 +670,9 @@ pub fn handling_text(row: HRow, s: &Setup) -> (String, bool, f32) {
         HRow::Steer => match own {
             Some(o) if o.steer_deg > 0.0 => (
                 if (h.steer - 1.0).abs() > 1e-3 {
-                    format!("{:.0}  >  {:.0} DEG", o.steer_deg, o.steer_deg * h.steer)
+                    fill(t.steer_change, &[&format!("{:.0}", o.steer_deg), &format!("{:.0}", o.steer_deg * h.steer)])
                 } else {
-                    format!("{:.0} DEG", o.steer_deg)
+                    fill(t.steer, &[&format!("{:.0}", o.steer_deg)])
                 },
                 (h.steer - 1.0).abs() > 1e-3,
                 share(h.steer, 0.5, 2.0),
@@ -664,7 +683,7 @@ pub fn handling_text(row: HRow, s: &Setup) -> (String, bool, f32) {
         HRow::Handbrake => mult(h.handbrake, 0.2, 5.0),
         HRow::BrakeBias => {
             let v = h.brake_bias.or(own.map(|o| o.brake_bias)).unwrap_or(0.5);
-            (format!("FRONT {:.0}%", v * 100.0), h.brake_bias.is_some(), v.clamp(0.0, 1.0))
+            (fill(t.brake_bias, &[&format!("{:.0}", v * 100.0)]), h.brake_bias.is_some(), v.clamp(0.0, 1.0))
         }
         HRow::DriveBias => {
             let v = h.drive_bias.or(own.map(|o| o.drive_bias.max(0.0))).unwrap_or(0.0);
@@ -672,8 +691,7 @@ pub fn handling_text(row: HRow, s: &Setup) -> (String, bool, f32) {
         }
         HRow::DrivePreset => {
             let p = DRIVE_PRESET.load(Ordering::Relaxed);
-            let name = match p { 1 => "REAR DRIVE", 2 => "ALL WHEELS", 3 => "FRONT DRIVE", _ => "CAR'S OWN" };
-            (name.to_owned(), p != 0, p as f32 / 3.0)
+            (t.preset[(p as usize).min(3)].to_owned(), p != 0, p as f32 / 3.0)
         }
         HRow::FrontCoupling => abs_text(h.front_drive[0], own.map_or(0.0, |o| o.front_drive[0]), 0.0, 3.0),
         HRow::FrontPreload => abs_text(h.front_drive[1], own.map_or(0.0, |o| o.front_drive[1]), 0.0, 3.0),
@@ -688,9 +706,9 @@ pub fn handling_text(row: HRow, s: &Setup) -> (String, bool, f32) {
         HRow::Mass => match own {
             Some(o) if o.mass_kg > 0.0 => (
                 if (h.mass - 1.0).abs() > 1e-3 {
-                    format!("{:.0}  >  {:.0} KG", o.mass_kg, o.mass_kg * h.mass)
+                    fill(t.mass_change, &[&format!("{:.0}", o.mass_kg), &format!("{:.0}", o.mass_kg * h.mass)])
                 } else {
-                    format!("{:.0} KG", o.mass_kg)
+                    fill(t.mass, &[&format!("{:.0}", o.mass_kg)])
                 },
                 (h.mass - 1.0).abs() > 1e-3,
                 share(h.mass, 0.5, 2.0),
@@ -702,14 +720,14 @@ pub fn handling_text(row: HRow, s: &Setup) -> (String, bool, f32) {
         HRow::Drag => mult(h.drag, 0.0, 30.0),
         HRow::FinalDrive => mult(h.final_drive, 0.6, 1.6),
         HRow::Gear(i) => {
-            let Some(o) = own else { return ("GET IN A CAR".to_owned(), false, -1.0) };
+            let Some(o) = own else { return (t.get_in_a_car.to_owned(), false, -1.0) };
             // A gear the car does not have has nothing to show or to change.
             if o.gears as usize <= i {
-                return ("N/A".to_owned(), false, -1.0);
+                return (t.na.to_owned(), false, -1.0);
             }
             let stock = o.ratios[i];
             if stock <= 0.0 {
-                return ("NO GEARBOX YET".to_owned(), false, -1.0);
+                return (t.no_gearbox_yet.to_owned(), false, -1.0);
             }
             let k = h.ratios[i];
             // What the gearbox is written with: the car's own ratio, the final drive, then this multiplier.
@@ -727,7 +745,8 @@ pub fn handling_text(row: HRow, s: &Setup) -> (String, bool, f32) {
 /// A ride height row's text and bar, in centimetres.
 fn height_text(v: f32) -> (String, bool, f32) {
     let cm = (v * 100.0).round() as i32;
-    (if cm == 0 { "STOCK".to_owned() } else { format!("{cm:+} CM") }, cm != 0, (v + 0.15) / 0.3)
+    let t = lang::t();
+    (if cm == 0 { t.stock.to_owned() } else { fill(t.height, &[&format!("{cm:+}")]) }, cm != 0, (v + 0.15) / 0.3)
 }
 
 /// A free stance row.
@@ -743,13 +762,14 @@ pub enum WRow {
 
 impl WRow {
     pub fn label(self) -> &'static str {
+        let t = lang::t();
         match self {
-            WRow::CamberFront => "Front camber",
-            WRow::CamberRear => "Rear camber",
-            WRow::TrackFront => "Front track width",
-            WRow::TrackRear => "Rear track width",
-            WRow::WidthFront => "Front tire width",
-            WRow::WidthRear => "Rear tire width",
+            WRow::CamberFront => t.w_camber_front,
+            WRow::CamberRear => t.w_camber_rear,
+            WRow::TrackFront => t.w_track_front,
+            WRow::TrackRear => t.w_track_rear,
+            WRow::WidthFront => t.w_width_front,
+            WRow::WidthRear => t.w_width_rear,
         }
     }
 }
@@ -774,12 +794,13 @@ pub fn step_wheels(row: WRow, up: bool) {
 
 pub fn wheels_text(row: WRow, s: &Setup) -> (String, bool, f32) {
     let w = &s.wheels;
-    let deg = |v: f32| (if v.abs() < 1e-3 { "STOCK".to_owned() } else { format!("{v:+.1} DEG") }, v.abs() >= 1e-3, (v + 15.0) / 30.0);
+    let t = lang::t();
+    let deg = |v: f32| (if v.abs() < 1e-3 { t.stock.to_owned() } else { fill(t.steer, &[&format!("{v:+.1}")]) }, v.abs() >= 1e-3, (v + 15.0) / 30.0);
     let cm = |v: f32| {
         let c = v * 100.0;
-        (if c.abs() < 0.05 { "STOCK".to_owned() } else { format!("{c:+.1} CM") }, c.abs() >= 0.05, (v + 0.10) / 0.35)
+        (if c.abs() < 0.05 { t.stock.to_owned() } else { fill(t.height, &[&format!("{c:+.1}")]) }, c.abs() >= 0.05, (v + 0.10) / 0.35)
     };
-    let x = |v: f32, lo: f32, hi: f32| (if (v - 1.0).abs() < 1e-3 { "STOCK".to_owned() } else { format!("x{v:.2}") }, (v - 1.0).abs() >= 1e-3, (v - lo) / (hi - lo));
+    let x = |v: f32, lo: f32, hi: f32| (if (v - 1.0).abs() < 1e-3 { t.stock.to_owned() } else { format!("x{v:.2}") }, (v - 1.0).abs() >= 1e-3, (v - lo) / (hi - lo));
     match row {
         WRow::CamberFront => deg(w.camber_front),
         WRow::CamberRear => deg(w.camber_rear),
@@ -795,7 +816,12 @@ pub fn step_volume(up: bool) {
 }
 
 pub fn volume_text(s: &Setup) -> (String, bool, f32) {
-    if s.volume <= 0.0 { ("STOCK".to_owned(), false, 0.0) } else { (format!("+{:.0} DB", s.volume), true, s.volume / 12.0) }
+    let t = lang::t();
+    if s.volume <= 0.0 {
+        (t.stock.to_owned(), false, 0.0)
+    } else {
+        (fill(t.volume, &[&format!("{:.0}", s.volume)]), true, s.volume / 12.0)
+    }
 }
 
 pub fn set_engine_sound(engine: Option<u32>) {
@@ -807,5 +833,6 @@ pub fn step_cam(up: bool) {
 }
 
 pub fn cam_text(s: &Setup) -> (String, bool, f32) {
-    (["STOCK", "MILD", "STREET", "RACE", "SLOW CHUG", "HEAVY CHUG"][s.cam.min(5) as usize].to_owned(), s.cam > 0, s.cam as f32 / 5.0)
+    let t = lang::t();
+    (t.cam[s.cam.min(5) as usize].to_owned(), s.cam > 0, s.cam as f32 / 5.0)
 }

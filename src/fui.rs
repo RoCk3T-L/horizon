@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 mod metrics {
     include!("fui/metrics.rs");
 }
-use metrics::{ATLAS_H, ATLAS_W, EM, GLYPHS};
+use metrics::{ATLAS_H, ATLAS_W, EM, GLYPHS, Glyph};
 
 const VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fui_vs.dxil"));
 const PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fui_ps.dxil"));
@@ -64,10 +64,11 @@ pub struct Layer {
     pub items: Vec<Item>,
 }
 
-/// The places a layer is kept, drawn in this order.
+/// The places a layer is kept, drawn in this order: a question over the menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
-    Menu = 1,
+    Menu = 0,
+    Prompt = 1,
 }
 
 static LAYERS: [Mutex<Option<Layer>>; 2] = [const { Mutex::new(None) }; 2];
@@ -94,15 +95,18 @@ pub(crate) fn shown() -> bool {
     SHOWN.iter().any(|s| s.load(Ordering::Acquire))
 }
 
-fn glyph(face: Face, c: char) -> &'static ([u16; 4], [i16; 2], f32) {
-    let i = (c as u32).wrapping_sub(32);
-    let i = if i < 95 { i as usize } else { ('?' as usize) - 32 };
-    &GLYPHS[face as usize][i]
+/// The glyph for `c` in `face`, or `?`'s when the face has none for it.
+fn glyph(face: Face, c: char) -> Glyph {
+    let table = GLYPHS[face as usize];
+    match table.binary_search_by_key(&(c as u32), |g| g.code) {
+        Ok(i) => table[i],
+        Err(_) => table[table.binary_search_by_key(&('?' as u32), |g| g.code).unwrap_or(0)],
+    }
 }
 
 /// How wide `text` is, in units, at `size` units to the em.
 pub fn measure(face: Face, size: f32, text: &str) -> f32 {
-    text.chars().map(|c| glyph(face, c).2).sum::<f32>() * size / EM[face as usize]
+    text.chars().map(|c| glyph(face, c).advance).sum::<f32>() * size / EM[face as usize]
 }
 
 /// The items as the shader takes them, in target pixels.
@@ -129,7 +133,9 @@ fn items(layer: &Layer, size: [u32; 2], out: &mut Vec<[f32; 20]>) {
                 };
                 let base = ay + y * k;
                 for c in text.chars() {
-                    let ([gx, gy, gw, gh], [left, top], advance) = *glyph(*face, c);
+                    let g = glyph(*face, c);
+                    let [gx, gy, gw, gh] = g.cell;
+                    let [left, top] = g.offset;
                     if gw > 0 {
                         let mut v = [0f32; 20];
                         v[..4].copy_from_slice(&[
@@ -143,7 +149,7 @@ fn items(layer: &Layer, size: [u32; 2], out: &mut Vec<[f32; 20]>) {
                         v[12..16].copy_from_slice(colour);
                         out.push(v);
                     }
-                    pen += advance * scale;
+                    pen += g.advance * scale;
                 }
             }
         }

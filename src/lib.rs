@@ -16,6 +16,7 @@ mod bench_route;
 mod fstyle;
 mod fui;
 mod input;
+mod lang;
 mod log;
 mod manual_gearbox;
 mod overlay;

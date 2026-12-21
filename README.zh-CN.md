@@ -6,6 +6,8 @@ GTA VI 的载具调校菜单，以独立 ASI 插件形式运行。
 
 游戏中按 **F4** 打开调校界面，实时修改当前驾驶载具的动力、极速、操控、姿态与引擎声音，并按车型保存调校方案。按键可配置：设置 `HORIZON_MENU_KEY` 可换成其他键。
 
+最后一个分区 **设置** 可在游戏运行中切换界面语言（英文、简体中文、俄语、德语、法语、西班牙语、巴西葡语），选择会记入调校存档，下次启动沿用。
+
 > **适用版本**：GTA VI build 1.0.2.1（Xbox Series X|S）。
 > 菜单调用的原生函数按该 build 的偏移定位并逐项校验，其他版本无法工作。
 
@@ -71,6 +73,7 @@ cargo build --release
 | 环境变量 | 说明 |
 |---|---|
 | `HORIZON_MENU_KEY` | 打开菜单的按键，默认 `F4`。接受 `F1`–`F24`、`INS`、`DEL`、`HOME`、`END`、`PGUP`、`PGDN`、`TAB`、`SPACE`、单个字母或数字，或 `0x73` 这类原始虚拟键码。启动时读取 |
+| `HORIZON_LANG` | 界面语言：`en`、`zh-CN`、`ru`、`de`、`fr`、`es`、`pt-BR`。优先于设置分区里保存的选择；两者都没有时跟随系统界面语言（支持的语言），否则用英文 |
 | `LARP_DATA_DIR` | 由宿主层（VODKA）设置：调校存档位于 `<dir>\horizon\tunes.txt`。未设置时用 `%LOCALAPPDATA%\horizon\tunes.txt` |
 | `HORIZON_VEH_MENU=0` | 关闭调校菜单 |
 | `HORIZON_NO_OVERLAY=1` | 不在画面上绘制菜单，其余功能照常（用于区分卡顿是否由绘制引起） |
