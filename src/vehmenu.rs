@@ -80,7 +80,7 @@ fn rows() -> &'static [(Row, Option<&'static str>)] {
             (Row::Handling(H::Brake), Some("BRAKES")),
             (Row::Handling(H::BrakeBias), None),
             (Row::Handling(H::Handbrake), None),
-            (Row::Reset, None),
+            (Row::Reset, Some("RESET")),
         ]
     })
 }
