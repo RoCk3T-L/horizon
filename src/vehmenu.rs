@@ -34,7 +34,7 @@ fn rows() -> &'static [(Row, Option<&'static str>)] {
     use crate::horizon_tune::{HRow as H, WRow as W};
     static ROWS: std::sync::OnceLock<Vec<(Row, Option<&'static str>)>> = std::sync::OnceLock::new();
     ROWS.get_or_init(|| {
-        // Tuning only: one section a part of the car; Tab moves between the sections.
+        // Tuning only: one section a part of the car; Page Up and Page Down move between them.
         vec![
             (Row::Handling(H::Mass), Some("CHASSIS")),
             (Row::Power, Some("ENGINE")),
@@ -89,7 +89,7 @@ struct Menu {
     /// The cursor and the first row shown, on the tuning list and on the engine sound list.
     cursor: [usize; 2],
     top: [usize; 2],
-    /// The tuning screen's section (Tab moves between them).
+    /// The tuning screen's section (Page Up and Page Down move between them).
     section: usize,
     held: u32,
     repeat: Option<(u32, Instant)>,
