@@ -1,7 +1,7 @@
 //! The layer's own interface, in the style of a racing game's: slanted see-through boxes and condensed
 //! text (Fira Sans Condensed, SIL Open Font License 1.1, `fui/FONT-OFL.txt`) drawn with premultiplied alpha
-//! over the presented frame, after the driving gauge and before the layer's panels. The vehicle menu and the
-//! drift missions' panel (`larp_hle`) give it [`Layer`]s; it draws every frame what they last gave.
+//! over the presented frame, after the driving gauge and before the layer's panels. The vehicle menu gives
+//! it [`Layer`]s; it draws every frame what they last gave.
 //!
 //! Coordinates are in units of a 1080-line picture (scaled to the output's height), from an anchor point
 //! given as a share of the output's width and height.

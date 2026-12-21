@@ -377,21 +377,6 @@ pub fn car() -> Option<u64> {
     with(|st| st.car)
 }
 
-#[allow(dead_code)] // no menu entry: kept for the saved-tune feature
-pub fn saved() -> Option<Setup> {
-    with(|st| st.car.and_then(|c| st.saved.get(&c).copied()))
-}
-
-#[allow(dead_code)]
-pub fn autoload() -> bool {
-    with(|st| st.autoload)
-}
-
-#[allow(dead_code)]
-pub fn autosave() -> bool {
-    with(|st| st.autosave)
-}
-
 /// Changes the tune; auto-saved for this car when auto-save is on.
 pub fn change(f: impl FnOnce(&mut Setup)) {
     with(|st| {
@@ -433,63 +418,10 @@ pub fn step_top(up: bool) {
     change(|s| s.top_add = if up { (s.top_add + TOP_STEP).min(TOP_MOST) } else { s.top_add.saturating_sub(TOP_STEP) });
 }
 
-/// Saves the tune for this car; false out of a car.
-#[allow(dead_code)]
-pub fn save() -> bool {
-    with(|st| {
-        let Some(c) = st.car else { return false };
-        st.saved.insert(c, st.setup);
-        write(st);
-        true
-    })
-}
-
-/// Loads this car's saved tune; false if none.
-#[allow(dead_code)]
-pub fn load_saved() -> bool {
-    with(|st| {
-        let Some(s) = st.car.and_then(|c| st.saved.get(&c).copied()) else { return false };
-        st.setup = s;
-        push(st);
-        true
-    })
-}
-
 pub fn reset() {
     with(|st| {
         st.setup = STOCK;
         push(st);
-    });
-}
-
-/// Forgets this car's saved tune; false if none.
-#[allow(dead_code)]
-pub fn delete() -> bool {
-    with(|st| {
-        let removed = st.car.is_some_and(|c| st.saved.remove(&c).is_some());
-        if removed {
-            write(st);
-        }
-        removed
-    })
-}
-
-#[allow(dead_code)]
-pub fn set_autoload(on: bool) {
-    with(|st| {
-        st.autoload = on;
-        write(st);
-    });
-}
-
-#[allow(dead_code)]
-pub fn set_autosave(on: bool) {
-    with(|st| {
-        st.autosave = on;
-        if on && let Some(c) = st.car {
-            st.saved.insert(c, st.setup);
-        }
-        write(st);
     });
 }
 

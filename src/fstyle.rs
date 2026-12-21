@@ -1,4 +1,4 @@
-//! The look the layer's own interface shares (the vehicle menu, the drift panel): a racing game's, drawn by
+//! The look the interface uses (the vehicle menu): a racing game's, drawn by
 //! `crate::fui`. Colours, and builders for its boxes, text and key chips.
 
 use crate::fui::{Align, Face, Item};

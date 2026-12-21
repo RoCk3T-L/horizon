@@ -1,5 +1,5 @@
 //! The game-side work of the tuning menu: the player's car's tune (engine power, top speed), and the
-//! submodules' own (`handling`, `wheels`, `stance`, `smoke`, `carvol`, `enginesnd`, `drift`), run from the
+//! submodules' own (`handling`, `wheels`, `stance`, `smoke`, `carvol`, `enginesnd`), run from the
 //! game's own script tick.
 //!
 //! The game's scripts call natives through handlers `void(NativeContext*)`,
@@ -30,10 +30,7 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-pub mod drift;
-mod drift_routes;
 pub mod handling;
-mod ghost;
 pub mod stance;
 pub mod wheels;
 pub mod carvol;
@@ -62,14 +59,8 @@ macro_rules! natives {
 
 natives! {
     PLAYER_PED_ID = "PLAYER_PED_ID", 0x6471_F11F_F69D_8A77, 0x450_4480;
-    GET_FRAME_COUNT = "GET_FRAME_COUNT", 0x030E_FF3E_8820_56A7, 0x3E8_5700;
-    GET_ENTITY_COORDS = "GET_ENTITY_COORDS", 0x6C66_0BB2_5792_A0F9, 0x3C0_9D00;
-    SET_ENTITY_COORDS_NO_OFFSET = "SET_ENTITY_COORDS_NO_OFFSET", 0x53E2_5C7A_DC65_CCAE, 0x3C1_36D0;
-    SET_ENTITY_HEADING = "SET_ENTITY_HEADING", 0xBA3B_9AE4_30D4_63F9, 0x3C1_3B80;
-    FREEZE_ENTITY_POSITION = "FREEZE_ENTITY_POSITION", 0x294E_68AB_8261_0485, 0x3C0_8A00;
     GET_ENTITY_MODEL = "GET_ENTITY_MODEL", 0x6DEF_2C9A_2589_560C, 0x3C0_A460;
     GET_ENTITY_SPEED = "GET_ENTITY_SPEED", 0x5ACC_207E_0494_5AEF, 0x3C0_A900;
-    GET_GROUND_Z = "GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD", 0x9CE6_1954_D5D6_3565, 0x3E8_5910;
     // The tune's (larp_hle::vehmenu): handler places checked against the ids in the image.
     GET_VEHICLE_PED_IS_USING = "GET_VEHICLE_PED_IS_USING", 0xE5D1_5782_9F6B_52FE, 0x4BF_5050;
     IS_PED_SITTING_IN_ANY_VEHICLE = "IS_PED_SITTING_IN_ANY_VEHICLE", 0x1246_0107_7D95_5A79, 0x4BF_6260;
@@ -78,16 +69,6 @@ natives! {
     SET_VEHICLE_CHEAT_POWER_INCREASE = "SET_VEHICLE_CHEAT_POWER_INCREASE", 0xAD41_E5E7_3182_066B, 0x4A9_2630;
     MODIFY_VEHICLE_TOP_SPEED = "MODIFY_VEHICLE_TOP_SPEED", 0x8B35_3295_CA52_6C73, 0x4A8_BE20;
     GET_VEHICLE_ESTIMATED_MAX_SPEED = "GET_VEHICLE_ESTIMATED_MAX_SPEED", 0x6EAD_60F4_01AD_0CBB, 0x4A8_66B0;
-    // Drift missions (`drift`): checked with natscan against the image like the rest.
-    GET_ENTITY_SPEED_VECTOR = "GET_ENTITY_SPEED_VECTOR", 0x95BE_623A_0D24_F67E, 0x3C0_A880;
-    SET_ENTITY_ALPHA = "SET_ENTITY_ALPHA", 0xE261_8458_F208_96D4, 0x3C1_2E30;
-    RESET_ENTITY_ALPHA = "RESET_ENTITY_ALPHA", 0xB886_2654_8BB4_610B, 0x3C1_1D20;
-    SET_ENTITY_NO_COLLISION_ENTITY = "SET_ENTITY_NO_COLLISION_ENTITY", 0x7DDC_3C72_1FC8_40F9, 0x3C1_4850;
-    BLIP_ADD_FOR_COORDS = "BLIP_ADD_FOR_COORDS", 0x0969_2FFD_AAB2_62AC, 0x44B_BFE0;
-    DOES_BLIP_EXIST = "DOES_BLIP_EXIST", 0xBF7F_4C4E_327D_05E8, 0x44B_DB20;
-    SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME = "SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", 0x03D8_4ECC_9F9C_8B14, 0x4A9_2990;
-    SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME = "SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", 0x6F1E_15F3_E06E_2BBB, 0x4A9_0FD0;
-    SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME = "SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", 0xC729_E2B5_0120_5689, 0x4A9_08C0;
     // Burnout smoke (`smoke`): ids checked against their handlers' cold blocks.
     REQUEST_NAMED_PTFX_ASSET = "REQUEST_NAMED_PTFX_ASSET", 0x43F2_B170_0D4D_CAC4, 0x446_9F80;
     HAS_NAMED_PTFX_ASSET_LOADED = "HAS_NAMED_PTFX_ASSET_LOADED", 0x6EC7_0A29_9A44_8D0D, 0x446_9640;
@@ -366,55 +347,9 @@ fn vector(x: f32, y: f32, z: f32) -> [u64; 2] {
     [f(x) | f(y) << 32, f(z)]
 }
 
-fn cells_of(parts: &[&[u64]]) -> Vec<u64> {
-    parts.concat()
-}
-
 fn player() -> Step<Entity> {
     let r = call(PLAYER_PED_ID, &[])?;
     Ok(Entity([r[0], r[1]]))
-}
-
-fn coords(e: Entity) -> Step<(f32, f32, f32)> {
-    let r = call(GET_ENTITY_COORDS, &[e.0[0], e.0[1], 0])?;
-    Ok((
-        f32::from_bits(r[0] as u32),
-        f32::from_bits((r[0] >> 32) as u32),
-        f32::from_bits(r[1] as u32),
-    ))
-}
-
-/// The ground's height under (x, y), once it has streamed in.
-fn ground_z(x: f32, y: f32) -> Step<Option<f32>> {
-    let mut z = 0f32;
-    let mut normal = [0f32; 4];
-    let v = vector(x, y, 1000.0);
-    // The native writes through plain pointers (float*, vector*).
-    let r = call(
-        GET_GROUND_Z,
-        &[
-            v[0],
-            v[1],
-            &mut z as *mut f32 as u64,
-            normal.as_mut_ptr() as u64,
-        ],
-    )?;
-    Ok((r[0] & 0xff != 0).then_some(z))
-}
-
-fn freeze(e: Entity, on: bool) -> Step<()> {
-    call(FREEZE_ENTITY_POSITION, &[e.0[0], e.0[1], flag(on)]).map(drop)
-}
-
-fn teleport(e: Entity, x: f32, y: f32, z: f32) -> Step<()> {
-    let v = vector(x, y, z);
-    // The no-offset form is the one the drift missions move with; `SET_ENTITY_COORDS`
-    // left the vehicle where it was.
-    call(
-        SET_ENTITY_COORDS_NO_OFFSET,
-        &cells_of(&[&e.0, &v, &[0, 0, 0, f(0.0)]]),
-    )
-    .map(drop)
 }
 
 fn vehicle_of(ped: Entity) -> Step<Entity> {
@@ -488,10 +423,6 @@ fn read_bytes(at: u64, out: &mut [u8]) -> bool {
 // ---------------------------------------------------------------------------
 // The tick
 // ---------------------------------------------------------------------------
-
-fn int_result(n: Native) -> Step<i64> {
-    Ok(i64::from(call(n, &[])?[0] as u32 as i32))
-}
 
 /// In front of PLAYER_PED_ID's handler.
 unsafe extern "system" fn player_ped_id(ctx: *mut NativeContext) {
@@ -773,9 +704,8 @@ static STEP_WORST: [AtomicU64; 6] = [
     AtomicU64::new(0),
 ];
 const STEP_NAMES: [&str; 6] = ["tune", "handling", "stance", "wheels", "carvol", "fx"];
-/// The two other steps of the script tick, outside the car's branch.
+/// The other step of the script tick, outside the car's branch.
 static PULSE_WORST: AtomicU64 = AtomicU64::new(0);
-static DRIFT_WORST: AtomicU64 = AtomicU64::new(0);
 
 fn note_steps(us: [u64; 6]) {
     for (at, took) in us.iter().enumerate() {
@@ -812,10 +742,9 @@ fn idle() {
                     })
                     .collect();
                 crate::say!(
-                    "drive steps (worst ms): {}, pulse {:.2}, drift {:.2}",
+                    "drive steps (worst ms): {}, pulse {:.2}",
                     steps.join(", "),
-                    PULSE_WORST.swap(0, Ordering::Relaxed) as f64 / 1000.0,
-                    DRIFT_WORST.swap(0, Ordering::Relaxed) as f64 / 1000.0
+                    PULSE_WORST.swap(0, Ordering::Relaxed) as f64 / 1000.0
                 );
             }
         });
@@ -872,16 +801,12 @@ fn idle_look() {
 /// The hook is in for the menu.
 static VEH_HOOKED: AtomicBool = AtomicBool::new(false);
 
-/// One step of the menu's work, on a game script thread's PLAYER_PED_ID call: the idle look, and the drift
-/// missions'.
+/// One step of the menu's work, on a game script thread's PLAYER_PED_ID call: the idle look.
 fn veh_tick() {
     let at = Instant::now();
     carvol::pulse();
     PULSE_WORST.fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
     idle();
-    let at = Instant::now();
-    drift::tick();
-    DRIFT_WORST.fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 #[cfg(test)]

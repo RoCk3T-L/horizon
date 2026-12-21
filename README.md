@@ -21,7 +21,7 @@ Press **F4** in game to open the tuning screen and adjust the car you are drivin
 | Handling | Handling feel |
 | Wheels | Rims and wheels |
 | Stance | Ride height and stance |
-| Saved tunes | Save and load tunes per car model |
+| Saved tunes | Kept per car model: a change is written to disk and restored when you get into that car again |
 | Reset to stock | Restore the stock setup in one step |
 
 ## Install
@@ -110,7 +110,7 @@ Reused as-is from REDLINE (GPL-3.0-or-later):
 - `vehmenu` — the tuning menu
 - `horizon_tune` — tune data and strings
 - `fstyle`, `fui` — interface style and drawing (including the HLSL shaders)
-- `bench_route` and its submodules (`handling`, `wheels`, `stance`, `smoke`, `carvol`, `enginesnd`, `drift`) — the game-side native calls
+- `bench_route` and its submodules (`handling`, `wheels`, `stance`, `smoke`, `carvol`, `enginesnd`) — the game-side native calls
 
 Written for this plugin:
 

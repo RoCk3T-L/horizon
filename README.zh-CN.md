@@ -21,7 +21,7 @@ GTA VI 的载具调校菜单，以独立 ASI 插件形式运行。
 | Handling | 操控手感 |
 | Wheels | 轮毂与车轮 |
 | Stance | 车身姿态 |
-| Saved tunes | 按车型保存 / 读取调校方案 |
+| Saved tunes | 按车型自动保留：改动写入磁盘，下次进入同款车时自动恢复 |
 | Reset to stock | 一键还原原厂设置 |
 
 ## 安装
@@ -110,7 +110,7 @@ cargo build --release
 - `vehmenu` — 调校菜单
 - `horizon_tune` — 调校数据与文案
 - `fstyle`、`fui` — 界面样式与绘制（含 HLSL 着色器）
-- `bench_route` 及其子模块（`handling`、`wheels`、`stance`、`smoke`、`carvol`、`enginesnd`、`drift`）— 游戏侧原生调用
+- `bench_route` 及其子模块（`handling`、`wheels`、`stance`、`smoke`、`carvol`、`enginesnd`）— 游戏侧原生调用
 
 为本插件自行实现的部分：
 
