@@ -99,6 +99,22 @@ struct Menu {
     /// The engine sound list is open (its rows: stock, then `ENGINE_SOUNDS`).
     sounds: bool,
     note: Option<String>,
+    /// A question waiting on an answer; while it is up, it takes every key.
+    prompt: Option<Prompt>,
+}
+
+/// A question the menu asks before a step that cannot be taken back.
+struct Prompt {
+    question: String,
+    /// Which answer is on: yes, or no (the one it opens on).
+    yes: bool,
+    act: Act,
+}
+
+/// What a prompt's yes does. One per step that cannot be undone.
+#[derive(Clone, Copy)]
+enum Act {
+    Reset,
 }
 
 static MENU: std::sync::Mutex<Menu> = std::sync::Mutex::new(Menu {
@@ -111,6 +127,7 @@ static MENU: std::sync::Mutex<Menu> = std::sync::Mutex::new(Menu {
     swallow: false,
     sounds: false,
     note: None,
+    prompt: None,
 });
 
 pub fn enabled() -> bool {
@@ -152,6 +169,31 @@ pub fn input(held: u32, toggle: bool, anything: bool) -> bool {
         m.swallow = false;
         return false;
     }
+    // A question up takes every key: the arrows pick the answer, Enter takes it, Esc drops it.
+    if m.prompt.is_some() {
+        let mut answer = None;
+        if let Some(p) = m.prompt.as_mut() {
+            if pressed & DIRECTIONS != 0 {
+                p.yes = !p.yes;
+            } else if pressed & CONFIRM != 0 {
+                answer = Some(p.yes);
+            } else if pressed & BACK != 0 {
+                answer = Some(false);
+            }
+        }
+        if let Some(yes) = answer {
+            let act = m.prompt.take().map(|p| p.act);
+            m.note = Some(match (yes, act) {
+                (true, Some(Act::Reset)) => {
+                    crate::horizon_tune::reset();
+                    format!("The {} is back to stock.", car_name())
+                }
+                _ => "Nothing was changed.".to_owned(),
+            });
+        }
+        show(&m);
+        return true;
+    }
     let now = Instant::now();
     let mut act = pressed;
     match m.repeat {
@@ -179,7 +221,13 @@ fn close(m: &mut Menu) {
     m.open = false;
     m.repeat = None;
     m.swallow = true;
+    m.prompt = None;
     crate::fui::hide(crate::fui::Slot::Menu);
+}
+
+/// The player's car, by name, for what the menu says about it.
+fn car_name() -> String {
+    crate::horizon_tune::car().map_or_else(|| "this car".to_owned(), crate::horizon_tune::car_name)
 }
 
 const SOUNDS: &[(&str, u32)] = crate::bench_route::enginesnd::ENGINE_SOUNDS;
@@ -303,11 +351,14 @@ fn act_on(m: &mut Menu, act: u32) {
         });
         return;
     }
-    let car = || tune::car().map_or_else(|| "this car".to_owned(), tune::car_name);
     match row {
         Some(Row::Reset) => {
-            tune::reset();
-            m.note = Some(format!("The {} is back to stock.", car()));
+            m.note = None;
+            m.prompt = Some(Prompt {
+                question: format!("Put the {} back to stock? Its saved tune cannot be brought back.", car_name()),
+                yes: false,
+                act: Act::Reset,
+            });
         }
         Some(Row::EngineSound) => {
             m.sounds = true;
@@ -487,6 +538,22 @@ fn show(m: &Menu) {
             }
         }
         y += row_h + gap;
+    }
+    // The question, over the list, while one is up.
+    if let Some(p) = &m.prompt {
+        let (pw, ph) = (w - 40.0, 136.0);
+        let (px, py) = (x0 + 20.0, list_top + 6.0);
+        out.push(solid(px - 4.0, py - 4.0, pw + 8.0, ph + 8.0, 12.0, PINK_DEEP));
+        out.push(panel(px, py, pw, ph, 0.0));
+        out.push(text(px + 22.0, py + 34.0, 21.0, Face::Text, Align::Left, WHITE, p.question.clone()));
+        let mut bx = px + 22.0;
+        for (label, on) in [("YES", p.yes), ("NO", !p.yes)] {
+            let bw = 118.0;
+            out.push(solid(bx, py + 58.0, bw, 42.0, 8.0, if on { WHITE } else { with_alpha(WHITE, 0.10) }));
+            out.push(text(bx + bw / 2.0, py + 86.0, 21.0, Face::Title, Align::Centre, if on { PINK_DEEP } else { SOFT }, label.to_owned()));
+            bx += bw + 14.0;
+        }
+        out.push(text(bx, py + 86.0, 18.0, Face::Text, Align::Left, with_alpha(WHITE, 0.55), "< > pick, ENTER take, ESC drop".to_owned()));
     }
     // The scroll bar, when the list is longer than shown.
     if n > VISIBLE {

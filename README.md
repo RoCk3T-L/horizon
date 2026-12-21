@@ -22,7 +22,7 @@ Press **F4** in game to open the tuning screen and adjust the car you are drivin
 | Wheels | Rims and wheels |
 | Stance | Ride height and stance |
 | Saved tunes | Kept per car model: a change is written to disk and restored when you get into that car again |
-| Reset to stock | Restore the stock setup in one step |
+| Reset to stock | Restore the stock setup, after a confirmation |
 
 ## Install
 

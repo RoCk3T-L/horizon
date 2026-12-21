@@ -22,7 +22,7 @@ GTA VI 的载具调校菜单，以独立 ASI 插件形式运行。
 | Wheels | 轮毂与车轮 |
 | Stance | 车身姿态 |
 | Saved tunes | 按车型自动保留：改动写入磁盘，下次进入同款车时自动恢复 |
-| Reset to stock | 一键还原原厂设置 |
+| Reset to stock | 还原原厂设置，执行前先确认 |
 
 ## 安装
 
