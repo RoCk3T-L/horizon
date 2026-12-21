@@ -636,16 +636,21 @@ fn apply_preset(p: u32, h: &mut Handling) {
 /// A game mod-item row: stock, then the car's available items in the game's own order.
 fn stance_text(kind: usize, item: Option<u32>) -> (String, bool, f32) {
     let t = lang::t();
-    let items = crate::bench_route::stance::offered(kind);
-    if items.is_empty() {
+    let ramp = crate::bench_route::stance::entries(kind);
+    if ramp.is_empty() {
         return (t.na.to_owned(), item.is_some(), -1.0);
     }
+    let Some(at) = ramp.iter().position(|&entry| entry == item) else {
+        return (t.na.to_owned(), true, -1.0);
+    };
+    let share = if ramp.len() > 1 { at as f32 / (ramp.len() - 1) as f32 } else { 0.0 };
     match item {
-        None => (t.stock.to_owned(), false, 0.0),
-        Some(item) => match items.iter().position(|&candidate| candidate == item) {
-            Some(i) => (format!("{} / {}", i + 1, items.len()), true, (i + 1) as f32 / items.len() as f32),
-            None => (t.na.to_owned(), true, -1.0),
-        },
+        None => (t.stock.to_owned(), false, share),
+        Some(_) => {
+            let items = ramp.iter().filter(|entry| entry.is_some()).count();
+            let rank = ramp[..=at].iter().filter(|entry| entry.is_some()).count();
+            (format!("{rank} / {items}"), true, share)
+        }
     }
 }
 

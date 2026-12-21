@@ -28,6 +28,101 @@ pub const KINDS: [(&str, &[u32]); 7] = [
     ("Suspension", &[0xe6de_018f, 0x5dab_d1fe, 0xd2ba_6a19]),
 ];
 
+/// What the game's tyre width items measured on the car, in metres, the narrowest first.
+const WIDTH_SIZES: [(u32, f32); 16] = [
+    (0x235d_0ae3, 0.09),
+    (0x32a1_a998, 0.12),
+    (0x2470_0d35, 0.15),
+    (0x4e27_60a3, 0.18),
+    (0xfbbd_bbd1, 0.21),
+    (0xed3e_1ed2, 0.24),
+    (0x8436_fb70, 0.30),
+    (0x51f9_96f6, 0.33),
+    (0x088a_841d, 0.36),
+    (0x2646_bf95, 0.39),
+    (0x2d5d_4dc2, 0.42),
+    (0x3b22_e94d, 0.45),
+    (0xd1c3_168b, 0.48),
+    (0xdf49_b198, 0.51),
+    (0xf66b_dfdc, 0.54),
+    (0x3e52_6e60, 0.57),
+];
+
+/// What the game's suspension items measured on the car, in metres, the lowest first.
+const HEIGHT_SIZES: [(u32, f32); 60] = [
+    (0x3606_1667, -0.30),
+    (0x1030_49d4, -0.29),
+    (0x01e6_ad41, -0.28),
+    (0xc725_b7bc, -0.27),
+    (0x204d_6a0e, -0.26),
+    (0xe85b_7a27, -0.25),
+    (0xda9c_deaa, -0.24),
+    (0x7c2c_21ca, -0.23),
+    (0x6d6a_8447, -0.22),
+    (0x355b_942e, -0.21),
+    (0x8fb5_48dc, -0.20),
+    (0x4c77_3c35, -0.19),
+    (0x3ab9_98ba, -0.18),
+    (0x28eb_751e, -0.17),
+    (0x1732_d1ad, -0.16),
+    (0x8602_af4b, -0.15),
+    (0x73b7_0ab4, -0.14),
+    (0x6a7e_7843, -0.13),
+    (0x502a_439b, -0.12),
+    (0x5d36_de10, -0.11),
+    (0x6d06_7daf, -0.10),
+    (0xe46b_eb24, -0.09),
+    (0xb6a2_0f91, -0.08),
+    (0x0944_b4cd, -0.07),
+    (0xd32f_48ab, -0.06),
+    (0x2e33_7eaa, -0.05),
+    (0xf865_130e, -0.04),
+    (0x31c2_05c7, -0.03),
+    (0x1bf8_da35, -0.02),
+    (0x5aac_579b, -0.01),
+    (0xa43d_c78e, 0.01),
+    (0x96b2_ac78, 0.02),
+    (0x87d1_0eb5, 0.03),
+    (0x6a52_d3b9, 0.04),
+    (0x203b_4013, 0.05),
+    (0x3710_6dbd, 0.06),
+    (0x4bef_977b, 0.07),
+    (0x5a7a_3490, 0.08),
+    (0xdf85_3ea8, 0.09),
+    (0x7561_54f6, 0.10),
+    (0x270f_b850, 0.11),
+    (0x1ae6_1ffd, 0.12),
+    (0xbcb9_63a5, 0.13),
+    (0xae72_c718, 0.14),
+    (0x602d_2a8e, 0.15),
+    (0x51ef_8e13, 0.16),
+    (0xed21_c475, 0.17),
+    (0xa0dd_2bf1, 0.18),
+    (0x92a3_8f7e, 0.19),
+    (0x5c91_2476, 0.20),
+    (0xb7e8_db30, 0.21),
+    (0x5aa0_20a0, 0.22),
+    (0x513e_0ddc, 0.23),
+    (0x7efd_e95b, 0.24),
+    (0xf5a5_d6a5, 0.25),
+    (0xa49b_3495, 0.26),
+    (0x960c_9778, 0.27),
+    (0xc418_738f, 0.28),
+    (0xddff_275c, 0.29),
+    (0x5971_80f7, 0.30),
+];
+
+/// What an item of `kind` measures, from the measurements above; an item not measured keeps its place
+/// after the measured ones.
+fn size(kind: usize, item: u32) -> f32 {
+    let table: &[(u32, f32)] = match kind {
+        WHEEL_WIDTH => &WIDTH_SIZES,
+        SUSPENSION => &HEIGHT_SIZES,
+        _ => return 0.0,
+    };
+    table.iter().find(|&&(id, _)| id == item).map_or(f32::INFINITY, |&(_, size)| size)
+}
+
 /// What the menu sees: per kind, the items the car can take.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Offer {
@@ -87,46 +182,58 @@ fn items(id: u32, cat: u32) -> Vec<u32> {
     out
 }
 
-/// The items the current car can take for `kind`, in the game's own order.
-pub fn offered(kind: usize) -> Vec<u32> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner()).offer.items[kind].clone()
-}
-
-fn next_item(items: &[u32], current: Option<u32>, up: bool) -> Option<u32> {
-    let Some(current) = current else {
-        return if up { items.first().copied() } else { None };
-    };
-    let Some(i) = items.iter().position(|&item| item == current) else { return None };
-    if up {
-        items.get(i + 1).copied().or(Some(current))
-    } else if i == 0 {
-        None
-    } else {
-        items.get(i - 1).copied()
-    }
-}
-
-/// The next item in the menu's stock → item 1 → item 2 … sequence. Stock is the left end.
-pub fn step(kind: usize, current: Option<u32>, up: bool) -> Option<u32> {
+/// The row's ramp: stock first, then the car's items by measured size, the smallest first.
+pub fn entries(kind: usize) -> Vec<Option<u32>> {
     let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    next_item(&st.offer.items[kind], current, up)
+    let mut items = st.offer.items[kind].clone();
+    if items.is_empty() {
+        return Vec::new();
+    }
+    items.sort_by(|&a, &b| size(kind, a).total_cmp(&size(kind, b)));
+    std::iter::once(None).chain(items.into_iter().map(Some)).collect()
+}
+
+fn next_entry(ramp: &[Option<u32>], current: Option<u32>, up: bool) -> Option<u32> {
+    let Some(at) = ramp.iter().position(|&entry| entry == current) else {
+        // A saved item the car no longer offers is taken as stock.
+        return if up { ramp.iter().copied().flatten().next() } else { None };
+    };
+    let next = if up { (at + 1).min(ramp.len().saturating_sub(1)) } else { at.saturating_sub(1) };
+    ramp.get(next).copied().flatten()
+}
+
+/// The next item in the menu's ramp: stock at the left end, then the items by size.
+pub fn step(kind: usize, current: Option<u32>, up: bool) -> Option<u32> {
+    next_entry(&entries(kind), current, up)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::next_item;
+    use super::{HEIGHT_SIZES, WIDTH_SIZES, next_entry, size};
+    use super::{SUSPENSION, WHEEL_WIDTH};
 
     #[test]
-    fn mod_items_step_between_stock_and_the_ends() {
-        let items = [10, 20, 30];
-        assert_eq!(next_item(&items, None, false), None);
-        assert_eq!(next_item(&items, None, true), Some(10));
-        assert_eq!(next_item(&items, Some(10), true), Some(20));
-        assert_eq!(next_item(&items, Some(30), true), Some(30));
-        assert_eq!(next_item(&items, Some(20), false), Some(10));
-        assert_eq!(next_item(&items, Some(10), false), None);
-        assert_eq!(next_item(&items, Some(99), true), None);
-        assert_eq!(next_item(&[], None, true), None);
+    fn stock_is_the_left_end_and_the_items_go_up_by_size() {
+        let ramp = [None, Some(10), Some(20), Some(30)];
+        assert_eq!(next_entry(&ramp, None, true), Some(10));
+        assert_eq!(next_entry(&ramp, None, false), None);
+        assert_eq!(next_entry(&ramp, Some(10), false), None);
+        assert_eq!(next_entry(&ramp, Some(10), true), Some(20));
+        assert_eq!(next_entry(&ramp, Some(30), true), Some(30));
+        // A saved item the car no longer offers is taken as stock.
+        assert_eq!(next_entry(&ramp, Some(99), true), Some(10));
+        assert_eq!(next_entry(&ramp, Some(99), false), None);
+        assert_eq!(next_entry(&[], None, true), None);
+    }
+
+    #[test]
+    fn the_measurements_rank_narrow_before_wide_and_low_before_high() {
+        assert!(WIDTH_SIZES.windows(2).all(|pair| pair[0].1 < pair[1].1));
+        assert!(HEIGHT_SIZES.windows(2).all(|pair| pair[0].1 < pair[1].1));
+        // Stock is not in either table, so it stays the first place of the ramp.
+        assert!(size(WHEEL_WIDTH, 0x235d_0ae3) < size(WHEEL_WIDTH, 0x3e52_6e60));
+        assert!(size(SUSPENSION, 0x3606_1667) < size(SUSPENSION, 0x5971_80f7));
+        assert_eq!(size(WHEEL_WIDTH, 0x0000_0001), f32::INFINITY);
     }
 }
 
