@@ -266,12 +266,6 @@ pub fn pump() {
             let anything = KEYS.iter().any(|k| k.load(Ordering::Relaxed));
             crate::vehmenu::input(held, toggle, anything);
         }
-        // F12: the draw on or off (to tell a stutter of it apart from the rest).
-        static F12: AtomicBool = AtomicBool::new(false);
-        let f12 = down(0x7B);
-        if F12.swap(f12, Ordering::Relaxed) != f12 && f12 {
-            crate::overlay::toggle_drawing();
-        }
         static OPEN: AtomicBool = AtomicBool::new(false);
         let open = crate::vehmenu::is_open();
         if OPEN.swap(open, Ordering::Relaxed) != open {

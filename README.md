@@ -57,7 +57,7 @@ No separate ASI loader is needed: VODKA's native mod loader maps the file. Horiz
 
 ### Key conflict
 
-VODKA binds **F11** as well: with performance alerts set to *Always* it hides or shows the alert bar, and while a warning is on screen it dismisses alerts until the game restarts. That is why Horizon opens on **F4**, which neither VODKA nor the title uses. If you set `LARP_MENU_KEY` to `F9`, `F10` or `F11`, both the tuning menu and VODKA react to the same press. Avoid `F12` too: it toggles Horizon's overlay drawing for troubleshooting.
+VODKA binds **F11** as well: with performance alerts set to *Always* it hides or shows the alert bar, and while a warning is on screen it dismisses alerts until the game restarts. That is why Horizon opens on **F4**, which neither VODKA nor the title uses. If you set `LARP_MENU_KEY` to `F9`, `F10` or `F11`, both the tuning menu and VODKA react to the same press.
 
 ## Controls
 
@@ -94,6 +94,7 @@ The output is `target/release/horizon.dll`; rename it to `Horizon.asi` and drop 
 |---|---|
 | `LARP_MENU_KEY` | The key that opens the menu, `F4` by default. Accepts `F1`–`F24`, `INS`, `DEL`, `HOME`, `END`, `PGUP`, `PGDN`, `TAB`, `SPACE`, a letter or a digit, or a raw virtual-key code such as `0x73`. Read at start-up |
 | `LARP_VEH_MENU=0` | Turns the tuning menu off |
+| `HORIZON_NO_OVERLAY=1` | Skips drawing the menu over the frame, leaving the rest of the mod running (for telling a stutter of the draw apart from the rest) |
 
 ## Logging
 

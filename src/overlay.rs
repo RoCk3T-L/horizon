@@ -78,20 +78,11 @@ fn probe() {
     }
 }
 
-/// Drawing can be left off by naming `HORIZON_NO_OVERLAY=1`, or toggled at run time with F12 (for
-/// telling the draw and the rest apart when something stutters).
+/// Drawing can be left off by naming `HORIZON_NO_OVERLAY=1` (for telling the draw and the rest apart
+/// when something stutters).
 fn drawing_off() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var("HORIZON_NO_OVERLAY").is_ok_and(|v| !v.is_empty() && v.trim() != "0"))
-}
-
-static DRAW_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// Turns the draw on or off; says what it is now.
-pub fn toggle_drawing() -> bool {
-    let on = !DRAW_ON.fetch_xor(true, Ordering::Relaxed);
-    crate::say!("overlay: drawing {}", if on && !drawing_off() { "on" } else { "off" });
-    on && !drawing_off()
 }
 
 /// Replaces the factory's create hook: the swap chain it makes is hooked in turn.
@@ -234,7 +225,7 @@ fn complain(why: String) {
 
 /// Draws the interface over the frame `swap` is about to present.
 fn draw(swap: *mut c_void) {
-    if drawing_off() || !DRAW_ON.load(Ordering::Relaxed) || !crate::fui::shown() {
+    if drawing_off() || !crate::fui::shown() {
         return;
     }
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
