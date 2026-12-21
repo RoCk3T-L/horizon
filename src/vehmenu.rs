@@ -1,10 +1,10 @@
 //! The vehicle menu over the game, on the key `crate::input::toggle_key` reads (F4 unless
-//! `LARP_MENU_KEY` names another): the tune of the car the player sits in -- engine power, top
+//! `HORIZON_MENU_KEY` names another): the tune of the car the player sits in -- engine power, top
 //! speed, car volume, engine sound, cammed idle, handling, wheels and stance -- and the tunes saved per car
 //! model.
 //! Driven like the settings menu (F10): arrows or the d-pad / left stick, Enter or A, Escape or B; while
 //! it is open the title gets no pad or keyboard input. The tune reaches the game in its script tick
-//! (`crate::bench_route`). `LARP_VEH_MENU=0`: off.
+//! (`crate::bench_route`). `HORIZON_VEH_MENU=0`: off.
 
 use std::time::{Duration, Instant};
 
@@ -114,7 +114,7 @@ static MENU: std::sync::Mutex<Menu> = std::sync::Mutex::new(Menu {
 
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_VEH_MENU").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("HORIZON_VEH_MENU").map_or(true, |v| v.trim() != "0"))
 }
 
 pub fn is_open() -> bool {

@@ -4,7 +4,7 @@
 
 GTA VI 的载具调校菜单，以独立 ASI 插件形式运行。
 
-游戏中按 **F4** 打开调校界面，实时修改当前驾驶载具的动力、极速、操控、姿态与引擎声音，并按车型保存调校方案。按键可配置：设置 `LARP_MENU_KEY` 可换成其他键。
+游戏中按 **F4** 打开调校界面，实时修改当前驾驶载具的动力、极速、操控、姿态与引擎声音，并按车型保存调校方案。按键可配置：设置 `HORIZON_MENU_KEY` 可换成其他键。
 
 > **适用版本**：GTA VI build 1.0.2.1（Xbox Series X|S）。
 > 菜单调用的原生函数按该 build 的偏移定位并逐项校验，其他版本无法工作。
@@ -69,9 +69,9 @@ cargo build --release
 
 | 环境变量 | 说明 |
 |---|---|
-| `LARP_MENU_KEY` | 打开菜单的按键，默认 `F4`。接受 `F1`–`F24`、`INS`、`DEL`、`HOME`、`END`、`PGUP`、`PGDN`、`TAB`、`SPACE`、单个字母或数字，或 `0x73` 这类原始虚拟键码。启动时读取 |
-| `LARP_DATA_DIR` | 调校存档位置，`<dir>\horizon\tunes.txt`；未设置时用 `%LOCALAPPDATA%\horizon\tunes.txt` |
-| `LARP_VEH_MENU=0` | 关闭调校菜单 |
+| `HORIZON_MENU_KEY` | 打开菜单的按键，默认 `F4`。接受 `F1`–`F24`、`INS`、`DEL`、`HOME`、`END`、`PGUP`、`PGDN`、`TAB`、`SPACE`、单个字母或数字，或 `0x73` 这类原始虚拟键码。启动时读取 |
+| `LARP_DATA_DIR` | 由宿主层（VODKA）设置：调校存档位于 `<dir>\horizon\tunes.txt`。未设置时用 `%LOCALAPPDATA%\horizon\tunes.txt` |
+| `HORIZON_VEH_MENU=0` | 关闭调校菜单 |
 | `HORIZON_NO_OVERLAY=1` | 不在画面上绘制菜单，其余功能照常（用于区分卡顿是否由绘制引起） |
 
 ## 日志

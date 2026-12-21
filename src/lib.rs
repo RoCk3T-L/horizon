@@ -1,5 +1,5 @@
 //! HORIZON's vehicle menu, as a mod for the layer's `mods` folder: a standalone `.asi` that puts the
-//! tuning menu (F4 by default; `LARP_MENU_KEY` names another key) -- performance, handling, stance,
+//! tuning menu (F4 by default; `HORIZON_MENU_KEY` names another key) -- performance, handling, stance,
 //! sound, saved tunes -- over the presented frame,
 //! without the layer itself.
 //!

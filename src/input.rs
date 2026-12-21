@@ -26,14 +26,14 @@ const WM_KEYUP: u32 = 0x0101;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_SYSKEYUP: u32 = 0x0105;
 
-/// The key that opens the menu until `LARP_MENU_KEY` names another: F4, which neither the layer nor the
+/// The key that opens the menu until `HORIZON_MENU_KEY` names another: F4, which neither the layer nor the
 /// title takes.
 const TOGGLE_DEFAULT: usize = 0x73;
 
-/// The key that opens the menu: `LARP_MENU_KEY` (`F4` by default), read once.
+/// The key that opens the menu: `HORIZON_MENU_KEY` (`F4` by default), read once.
 pub fn toggle_key() -> usize {
     static KEY: OnceLock<usize> = OnceLock::new();
-    *KEY.get_or_init(|| std::env::var("LARP_MENU_KEY").ok().and_then(|v| parse_key(v.trim())).unwrap_or(TOGGLE_DEFAULT))
+    *KEY.get_or_init(|| std::env::var("HORIZON_MENU_KEY").ok().and_then(|v| parse_key(v.trim())).unwrap_or(TOGGLE_DEFAULT))
 }
 
 /// The toggle key's name, for the interface and the log (`F4`, `INS`, `0x73`).

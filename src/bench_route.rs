@@ -447,7 +447,7 @@ unsafe extern "system" fn player_ped_id(ctx: *mut NativeContext) {
     };
 }
 
-/// Hooks PLAYER_PED_ID's handler when the menu is on (`LARP_VEH_MENU=0`: off).
+/// Hooks PLAYER_PED_ID's handler when the menu is on (`HORIZON_VEH_MENU=0`: off).
 /// On another game build, or with a handler not as expected, the menu's work
 /// is left off (the title then runs without a tune).
 ///
@@ -455,8 +455,8 @@ unsafe extern "system" fn player_ped_id(ctx: *mut NativeContext) {
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs
 /// yet.
 pub unsafe fn apply_asked(base: usize, size: usize) {
-    // The vehicle menu (larp_hle::vehmenu) runs from the same hook; LARP_VEH_MENU=0 leaves it off.
-    let menu = std::env::var("LARP_VEH_MENU").map_or(true, |v| v.trim() != "0");
+    // The vehicle menu (larp_hle::vehmenu) runs from the same hook; HORIZON_VEH_MENU=0 leaves it off.
+    let menu = std::env::var("HORIZON_VEH_MENU").map_or(true, |v| v.trim() != "0");
     if !menu {
         return;
     }
