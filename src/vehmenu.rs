@@ -1,4 +1,5 @@
-//! The vehicle menu over the game, on F11: the tune of the car the player sits in -- engine power, top
+//! The vehicle menu over the game, on the key `crate::input::toggle_key` reads (F4 unless
+//! `LARP_MENU_KEY` names another): the tune of the car the player sits in -- engine power, top
 //! speed, car volume, engine sound, cammed idle, handling, wheels and stance -- and the tunes saved per car
 //! model.
 //! Driven like the settings menu (F10): arrows or the d-pad / left stick, Enter or A, Escape or B; while
@@ -120,18 +121,19 @@ pub fn is_open() -> bool {
     MENU.lock().map(|m| m.open).unwrap_or(false)
 }
 
-/// A poll's input: `held` the menu actions held (`crate::settings`' bits), `f11` the F11 key held,
-/// `anything` any key or button held. True while the menu takes the input (the title then gets none).
-pub fn input(held: u32, f11: bool, anything: bool) -> bool {
+/// A poll's input: `held` the menu actions held (`crate::settings`' bits), `toggle` the menu's own key
+/// held (`crate::input::toggle_key`), `anything` any key or button held. True while the menu takes the
+/// input (the title then gets none).
+pub fn input(held: u32, toggle: bool, anything: bool) -> bool {
     if !enabled() {
         return false;
     }
     let mut m = MENU.lock().unwrap_or_else(|e| e.into_inner());
-    const F11: u32 = 1 << 31;
-    let held = held | if f11 { F11 } else { 0 };
+    const TOGGLE: u32 = 1 << 31;
+    let held = held | if toggle { TOGGLE } else { 0 };
     let pressed = held & !m.held;
     m.held = held;
-    if pressed & F11 != 0 {
+    if pressed & TOGGLE != 0 {
         if m.open {
             close(&mut m);
         } else {
@@ -519,6 +521,6 @@ fn show(m: &Menu) {
         kx = chip(&mut out, kx, ky, "ENTER", enter);
     }
     kx = chip(&mut out, kx, ky, "ESC / BKSP", "Back");
-    chip(&mut out, kx, ky, "F11", "Hide");
+    chip(&mut out, kx, ky, crate::input::toggle_name(), "Hide");
     crate::fui::show(Slot::Menu, Layer { anchor: [0.0, 0.0], scale: 1.0, items: out });
 }

@@ -524,7 +524,7 @@ unsafe extern "system" fn player_ped_id(ctx: *mut NativeContext) {
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs
 /// yet.
 pub unsafe fn apply_asked(base: usize, size: usize) {
-    // The F11 vehicle menu (larp_hle::vehmenu) runs from the same hook; LARP_VEH_MENU=0 leaves it off.
+    // The vehicle menu (larp_hle::vehmenu) runs from the same hook; LARP_VEH_MENU=0 leaves it off.
     let menu = std::env::var("LARP_VEH_MENU").map_or(true, |v| v.trim() != "0");
     if !menu {
         return;
@@ -605,17 +605,17 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     VEH_HOOKED.store(true, Ordering::Relaxed);
     tracing::info!(
         natives = ALL.len(),
-        "vehicle menu: natives checked, the tune runs from the game's script tick (F11)"
+        "vehicle menu: natives checked, the tune runs from the game's script tick"
     );
     // SAFETY: the image checked above (build 1.0.2.1, natives where it has them).
     unsafe { handling::install_gearbox_hook(base, size) };
 }
 
 // ---------------------------------------------------------------------------
-// The vehicle menu's tune (larp_hle::vehmenu, F11)
+// The vehicle menu's tune (larp_hle::vehmenu)
 // ---------------------------------------------------------------------------
 
-/// The F11 menu's tune for the player's vehicle: an engine power multiplier and metres a second of top speed
+/// The menu's tune for the player's vehicle: an engine power multiplier and metres a second of top speed
 /// added (applied to each vehicle the player sits in, once a change).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tune {

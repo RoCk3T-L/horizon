@@ -4,7 +4,7 @@
 
 Vehicle tuning menu for GTA VI, shipped as a standalone ASI plugin.
 
-Press **F11** in game to open the tuning screen and adjust the car you are driving — power, top speed, handling, stance and engine sound — live, with tunes saved per car model.
+Press **F4** in game to open the tuning screen and adjust the car you are driving — power, top speed, handling, stance and engine sound — live, with tunes saved per car model. The key is configurable: set `LARP_MENU_KEY` to use another one.
 
 > **Supported build**: GTA VI 1.0.2.1 (Xbox Series X|S).
 > Every native the menu calls is located by its offset in that build and verified before use; other builds will not work.
@@ -28,7 +28,7 @@ Press **F11** in game to open the tuning screen and adjust the car you are drivi
 
 1. The game needs an environment that loads `.asi` files (an ASI loader, or the layer's `mods` folder).
 2. Put `Horizon.asi` into that `mods` folder.
-3. Launch the game, get into a vehicle, press **F11**.
+3. Launch the game, get into a vehicle, press **F4**.
 
 The plugin does not need the host layer itself: the game image, input and overlay are all handled in-process.
 
@@ -41,7 +41,7 @@ The plugin does not need the host layer itself: the game image, input and overla
 3. Copy `Horizon.asi` into that folder.
 4. Go back to the launcher, refresh the list and switch Horizon on.
 5. Close the game if it is running — the next launch uses the enabled files.
-6. Start the game, get into a vehicle and press **F11**.
+6. Start the game, get into a vehicle and press **F4**.
 
 No separate ASI loader is needed: VODKA's native mod loader maps the file. Horizon also runs under any other ASI loader, with or without VODKA.
 
@@ -57,7 +57,7 @@ No separate ASI loader is needed: VODKA's native mod loader maps the file. Horiz
 
 ### Key conflict
 
-VODKA binds **F11** as well: with performance alerts set to *Always*, F11 hides or shows the alert bar, and while a warning is on screen it dismisses alerts until the game restarts. Set **F10 → Display → Performance alerts** to *Off* if F11 should belong to the tuning menu alone.
+VODKA binds **F11** as well: with performance alerts set to *Always* it hides or shows the alert bar, and while a warning is on screen it dismisses alerts until the game restarts. That is why Horizon opens on **F4**, which neither VODKA nor the title uses. If you set `LARP_MENU_KEY` to `F9`, `F10` or `F11`, both the tuning menu and VODKA react to the same press. Avoid `F12` too: it toggles Horizon's overlay drawing for troubleshooting.
 
 ## Controls
 
@@ -68,7 +68,7 @@ VODKA binds **F11** as well: with performance alerts set to *Always*, F11 hides 
 | Switch section | `Tab` / `Shift+Tab` | — | Next / previous tuning section |
 | Confirm | `Enter` | `A` | Enter / confirm |
 | Back | `Esc` / `Backspace` | `B` | Up one level |
-| Hide | `F11` | — | Close the menu |
+| Hide | `F4` or the configured key | — | Close the menu |
 
 While the menu is open, the game itself receives no keyboard or gamepad input.
 
@@ -92,6 +92,7 @@ The output is `target/release/horizon.dll`; rename it to `Horizon.asi` and drop 
 
 | Environment variable | Effect |
 |---|---|
+| `LARP_MENU_KEY` | The key that opens the menu, `F4` by default. Accepts `F1`–`F24`, `INS`, `DEL`, `HOME`, `END`, `PGUP`, `PGDN`, `TAB`, `SPACE`, a letter or a digit, or a raw virtual-key code such as `0x73`. Read at start-up |
 | `LARP_VEH_MENU=0` | Turns the tuning menu off |
 
 ## Logging

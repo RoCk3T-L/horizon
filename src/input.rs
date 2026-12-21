@@ -26,7 +26,92 @@ const WM_KEYUP: u32 = 0x0101;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_SYSKEYUP: u32 = 0x0105;
 
-const VK_F11: usize = 0x7A;
+/// The key that opens the menu until `LARP_MENU_KEY` names another: F4, which neither the layer nor the
+/// title takes.
+const TOGGLE_DEFAULT: usize = 0x73;
+
+/// The key that opens the menu: `LARP_MENU_KEY` (`F4` by default), read once.
+pub fn toggle_key() -> usize {
+    static KEY: OnceLock<usize> = OnceLock::new();
+    *KEY.get_or_init(|| std::env::var("LARP_MENU_KEY").ok().and_then(|v| parse_key(v.trim())).unwrap_or(TOGGLE_DEFAULT))
+}
+
+/// The toggle key's name, for the interface and the log (`F4`, `INS`, `0x73`).
+pub fn toggle_name() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| name_of(toggle_key()))
+}
+
+/// A virtual-key code from a name (`F4`, `INS`, `A`, `5`) or a raw code (`0x73`, `115`).
+fn parse_key(text: &str) -> Option<usize> {
+    if let Some(n) = text.strip_prefix(['F', 'f']).and_then(|n| n.parse::<usize>().ok())
+        && (1..=24).contains(&n)
+    {
+        return Some(0x70 + n - 1);
+    }
+    let named = [
+        ("INS", 0x2D),
+        ("INSERT", 0x2D),
+        ("DEL", 0x2E),
+        ("DELETE", 0x2E),
+        ("HOME", 0x24),
+        ("END", 0x23),
+        ("PGUP", 0x21),
+        ("PRIOR", 0x21),
+        ("PGDN", 0x22),
+        ("NEXT", 0x22),
+        ("TAB", 0x09),
+        ("SPACE", 0x20),
+        ("BKSP", 0x08),
+        ("BACKSPACE", 0x08),
+        ("ENTER", 0x0D),
+        ("RETURN", 0x0D),
+        ("ESC", 0x1B),
+        ("ESCAPE", 0x1B),
+    ];
+    let upper = text.to_ascii_uppercase();
+    if let Some((_, vk)) = named.iter().find(|(name, _)| *name == upper) {
+        return Some(*vk);
+    }
+    if let Some(raw) = upper.strip_prefix("0X") {
+        return usize::from_str_radix(raw, 16).ok().filter(|vk| (1..256).contains(vk));
+    }
+    // A single letter or digit is that key, not a code: `4` is the digit's key, `115` the code of F4.
+    let mut chars = upper.chars();
+    if let (Some(c), None) = (chars.next(), chars.next())
+        && c.is_ascii_alphanumeric()
+    {
+        return Some(c as usize);
+    }
+    upper.parse::<usize>().ok().filter(|vk| (1..256).contains(vk))
+}
+
+/// The name of a virtual-key code, for the interface: `F4`, `INS`, the letter or digit, else the code.
+fn name_of(vk: usize) -> String {
+    if (0x70..0x88).contains(&vk) {
+        return format!("F{}", vk - 0x70 + 1);
+    }
+    let named = [
+        (0x2D, "INS"),
+        (0x2E, "DEL"),
+        (0x24, "HOME"),
+        (0x23, "END"),
+        (0x21, "PGUP"),
+        (0x22, "PGDN"),
+        (0x09, "TAB"),
+        (0x20, "SPACE"),
+        (0x08, "BKSP"),
+        (0x0D, "ENTER"),
+        (0x1B, "ESC"),
+    ];
+    if let Some((_, name)) = named.iter().find(|(code, _)| *code == vk) {
+        return (*name).to_string();
+    }
+    match u8::try_from(vk).map(|k| k as char) {
+        Ok(c) if c.is_ascii_alphanumeric() => c.to_string(),
+        _ => format!("0x{vk:02X}"),
+    }
+}
 
 static START: OnceLock<Instant> = OnceLock::new();
 /// When the menu was last looked at (ms since [`START`]), so the fallback thread knows a present has
@@ -177,9 +262,9 @@ pub fn pump() {
         }
         if focus {
             let held = held();
-            let f11 = down(VK_F11);
+            let toggle = down(toggle_key());
             let anything = KEYS.iter().any(|k| k.load(Ordering::Relaxed));
-            crate::vehmenu::input(held, f11, anything);
+            crate::vehmenu::input(held, toggle, anything);
         }
         // F12: the draw on or off (to tell a stutter of it apart from the rest).
         static F12: AtomicBool = AtomicBool::new(false);

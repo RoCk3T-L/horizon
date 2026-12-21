@@ -1,5 +1,6 @@
 //! HORIZON's vehicle menu, as a mod for the layer's `mods` folder: a standalone `.asi` that puts the
-//! F11 tuning menu (performance, handling, stance, sound, saved tunes) over the presented frame,
+//! tuning menu (F4 by default; `LARP_MENU_KEY` names another key) -- performance, handling, stance,
+//! sound, saved tunes -- over the presented frame,
 //! without the layer itself.
 //!
 //! What is reused as it is from REDLINE (GPL-3.0-or-later): the menu (`vehmenu`), the tunes
@@ -70,7 +71,7 @@ fn init() {
             Err(why) => crate::say!("horizon: the overlay is off: {why}"),
         }
         input::start();
-        crate::say!("horizon: ready: F11 opens the garage menu");
+        crate::say!("horizon: ready: {} opens the garage menu", input::toggle_name());
     });
 }
 
