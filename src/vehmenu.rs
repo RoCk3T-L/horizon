@@ -218,7 +218,7 @@ fn sec(m: &Menu) -> (&'static str, usize, usize) {
 }
 
 fn act_on(m: &mut Menu, act: u32) {
-    // Tab: the section on, Shift+Tab the one before; the cursor starts at its top.
+    // Page Up and Page Down: the section before, the one after; the cursor starts at its top.
     if !m.sounds && act & (SECTION_NEXT | SECTION_PREV) != 0 {
         let n = sections().len();
         m.section = if act & SECTION_PREV != 0 { (m.section + n - 1) % n } else { (m.section + 1) % n };
@@ -507,7 +507,7 @@ fn show(m: &Menu) {
     // The keys.
     let ky = y + 6.0;
     let mut kx = chip(&mut out, x0, ky, "UP / DOWN", "Move");
-    kx = chip(&mut out, kx, ky, "TAB", "Section");
+    kx = chip(&mut out, kx, ky, "PGUP / PGDN", "Section");
     let row = (!m.sounds).then(|| rows()[first + at].0);
     let on_tune = matches!(row, Some(Row::Power | Row::Top | Row::Handling(_) | Row::Wheels(_) | Row::Volume | Row::Cam));
     kx = chip(&mut out, kx, ky, "< >", if on_tune { "Adjust" } else { "Page" });

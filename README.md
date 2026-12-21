@@ -65,7 +65,7 @@ VODKA binds **F11** as well: with performance alerts set to *Always* it hides or
 |---|---|---|---|
 | Up / down | `↑` `↓` | D-pad / left stick | Move the cursor |
 | Left / right | `←` `→` | D-pad / left stick | Adjust a value / turn the page |
-| Switch section | `Tab` / `Shift+Tab` | — | Next / previous tuning section |
+| Switch section | `Page Down` / `Page Up` | — | Next / previous tuning section |
 | Confirm | `Enter` | `A` | Enter / confirm |
 | Back | `Esc` / `Backspace` | `B` | Up one level |
 | Hide | `F4` or the configured key | — | Close the menu |

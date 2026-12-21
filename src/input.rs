@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowsHookExW, WH_KEYBOARD_LL,
 };
 
-use crate::settings::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, SECTION_NEXT, SECTION_PREV, UP};
+use crate::settings::{BACK, CONFIRM, DOWN, LEFT, RIGHT, SECTION_NEXT, SECTION_PREV, UP};
 
 /// Every virtual key's state, as the hook last saw it.
 static KEYS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
@@ -132,7 +132,7 @@ pub fn start() {
 }
 
 /// Whether a key goes on to the title: system keys (Alt, Windows) are never kept back, so Alt+Tab and the
-/// like still work with the menu open (Tab alone is the tuning screen's section key, so it is kept back);
+/// like still work with the menu open (Tab alone is the menu's to keep back, as every other key is);
 /// neither is Print Screen, whose screenshot the system takes as the key passes.
 fn passes(vk: usize) -> bool {
     matches!(vk, 0x12 | 0x2C | 0x5B | 0x5C | 0xA4 | 0xA5)
@@ -230,16 +230,13 @@ fn held() -> u32 {
         (0x0D, CONFIRM),
         (0x1B, BACK),
         (0x08, BACK),
-        (0x21, PREV_PAGE),
-        (0x22, NEXT_PAGE),
+        // Page Up and Page Down: the tuning screen's section before, or after.
+        (0x21, SECTION_PREV),
+        (0x22, SECTION_NEXT),
     ] {
         if down(vk) {
             held |= action;
         }
-    }
-    // Tab: the tuning screen's section on, or back with Shift held.
-    if down(0x09) {
-        held |= if down(0x10) || down(0xA0) || down(0xA1) { SECTION_PREV } else { SECTION_NEXT };
     }
     held
 }
