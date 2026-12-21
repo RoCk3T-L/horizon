@@ -8,7 +8,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::settings::{BACK, CONFIRM, DOWN, LEFT, RIGHT, SECTION_NEXT, SECTION_PREV, UP};
+use crate::settings::{BACK, CONFIRM, DOWN, LEFT, RESET, RIGHT, SECTION_NEXT, SECTION_PREV, UP};
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
@@ -191,6 +191,17 @@ pub fn input(held: u32, toggle: bool, anything: bool) -> bool {
                 _ => "Nothing was changed.".to_owned(),
             });
         }
+        show(&m);
+        return true;
+    }
+    // R: the reset question, from wherever the cursor is (not over the engine sound list).
+    if pressed & RESET != 0 && !m.sounds {
+        m.note = None;
+        m.prompt = Some(Prompt {
+            question: format!("Put the {} back to stock? Its saved tune cannot be brought back.", car_name()),
+            yes: false,
+            act: Act::Reset,
+        });
         show(&m);
         return true;
     }
@@ -589,6 +600,9 @@ fn show(m: &Menu) {
         kx = chip(&mut out, kx, ky, "ENTER", enter);
     }
     kx = chip(&mut out, kx, ky, "ESC / BKSP", "Back");
+    if !m.sounds {
+        kx = chip(&mut out, kx, ky, "R", "Reset");
+    }
     chip(&mut out, kx, ky, crate::input::toggle_name(), "Hide");
     crate::fui::show(Slot::Menu, Layer { anchor: [0.0, 0.0], scale: 1.0, items: out });
 }

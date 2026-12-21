@@ -45,6 +45,7 @@ Any other ASI loader works too, its `mods` folder included; no separate loader i
 | Switch section | `Page Down` / `Page Up` | — | Next / previous tuning section |
 | Confirm | `Enter` | `A` | Enter / confirm |
 | Back | `Esc` / `Backspace` | `B` | Up one level |
+| Reset to stock | `R` | — | Ask to put the car back to stock, from any section |
 | Hide | `F4` or the configured key | — | Close the menu |
 
 While the menu is open, the game itself receives no keyboard or gamepad input.

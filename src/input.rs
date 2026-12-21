@@ -16,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowsHookExW, WH_KEYBOARD_LL,
 };
 
-use crate::settings::{BACK, CONFIRM, DOWN, LEFT, RIGHT, SECTION_NEXT, SECTION_PREV, UP};
+use crate::settings::{BACK, CONFIRM, DOWN, LEFT, RESET, RIGHT, SECTION_NEXT, SECTION_PREV, UP};
 
 /// Every virtual key's state, as the hook last saw it.
 static KEYS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
@@ -233,6 +233,8 @@ fn held() -> u32 {
         // Page Up and Page Down: the tuning screen's section before, or after.
         (0x21, SECTION_PREV),
         (0x22, SECTION_NEXT),
+        // R: the reset question, from wherever the cursor is.
+        (0x52, RESET),
     ] {
         if down(vk) {
             held |= action;
