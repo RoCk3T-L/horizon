@@ -14,6 +14,9 @@ const ADD_ITEM: usize = 0x4ab_e000;
 const REMOVE_ITEM: usize = 0x4aa_5360;
 const HEAP_FREE: usize = 0x4d9_c130;
 
+pub const WHEEL_WIDTH: usize = 5;
+pub const SUSPENSION: usize = 6;
+
 /// The kinds shown, with the game's category hashes (one or more: a car has some of them).
 pub const KINDS: [(&str, &[u32]); 7] = [
     ("Front camber", &[0xf75a_745a, 0x2210_2152]),
@@ -82,6 +85,49 @@ fn items(id: u32, cat: u32) -> Vec<u32> {
         let _ = unsafe { guarded(base() + HEAP_FREE, arr.data as usize, 0) };
     }
     out
+}
+
+/// The items the current car can take for `kind`, in the game's own order.
+pub fn offered(kind: usize) -> Vec<u32> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).offer.items[kind].clone()
+}
+
+fn next_item(items: &[u32], current: Option<u32>, up: bool) -> Option<u32> {
+    let Some(current) = current else {
+        return if up { items.first().copied() } else { None };
+    };
+    let Some(i) = items.iter().position(|&item| item == current) else { return None };
+    if up {
+        items.get(i + 1).copied().or(Some(current))
+    } else if i == 0 {
+        None
+    } else {
+        items.get(i - 1).copied()
+    }
+}
+
+/// The next item in the menu's stock → item 1 → item 2 … sequence. Stock is the left end.
+pub fn step(kind: usize, current: Option<u32>, up: bool) -> Option<u32> {
+    let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    next_item(&st.offer.items[kind], current, up)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_item;
+
+    #[test]
+    fn mod_items_step_between_stock_and_the_ends() {
+        let items = [10, 20, 30];
+        assert_eq!(next_item(&items, None, false), None);
+        assert_eq!(next_item(&items, None, true), Some(10));
+        assert_eq!(next_item(&items, Some(10), true), Some(20));
+        assert_eq!(next_item(&items, Some(30), true), Some(30));
+        assert_eq!(next_item(&items, Some(20), false), Some(10));
+        assert_eq!(next_item(&items, Some(10), false), None);
+        assert_eq!(next_item(&items, Some(99), true), None);
+        assert_eq!(next_item(&[], None, true), None);
+    }
 }
 
 /// Asks for all kinds at once (a saved tune).

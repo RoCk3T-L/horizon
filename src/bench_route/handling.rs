@@ -33,10 +33,8 @@ const LOCK_LEAVE: usize = 0x4d9_dab0;
 const GET_WHEEL_COMP: usize = 0x515_d910;
 /// The handling component container (entity id → object; +0x60: "wheels need setting up again").
 const HANDLING_CONTAINER: usize = 0x4fe_37f0;
-/// The game's wheel refresh (wheel component, full): with full set it clears the wheels' cached component
-/// pointers and sets wheels and axles up again from the current components, then runs the steps the game
-/// always runs after (axle rebuild, the render notify): calling the inner re-setup (0x1458e5350) alone moved
-/// the tyres but not the body (2026-12-07, `~/modref/handling-re/height/HEIGHT.md`).
+/// The game's wheel refresh (wheel component, full): clears the wheels' cached component pointers and sets
+/// wheels and axles up again from the current components.
 const WHEEL_RESETUP: usize = 0x58e_5200;
 const VT_CHASSIS: usize = 0x655_9480;
 const VT_DOWNFORCE: usize = 0x655_94a0;
@@ -79,9 +77,7 @@ pub struct Handling {
     pub downforce_rear: f32,
     /// Multiplier of the car's own air drag coefficient (the chassis' +0x0c).
     pub drag: f32,
-    /// Ride height change, metres (positive: higher), an axle each (0: the front axle).
-    pub height_front: f32,
-    pub height_rear: f32,
+    // Ride height is selected through the game's suspension items (`stance`), not a raw component offset.
     /// Share of braking at the front (0 to 1).
     pub brake_bias: Option<f32>,
     /// Share of drive at the front (0 RWD, 1 FWD).
@@ -116,8 +112,6 @@ pub const STOCK: Handling = Handling {
     downforce_front: 1.0,
     downforce_rear: 1.0,
     drag: 1.0,
-    height_front: 0.0,
-    height_rear: 0.0,
     brake_bias: None,
     drive_bias: None,
     front_drive: [None; 4],
@@ -649,10 +643,7 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>) {
         || h.grip != was.grip
         || h.grip_front != was.grip_front
         || h.grip_rear != was.grip_rear;
-    let suspension = h.damping != was.damping
-        || h.antiroll != was.antiroll
-        || h.height_front != was.height_front
-        || h.height_rear != was.height_rear;
+    let suspension = h.damping != was.damping || h.antiroll != was.antiroll;
     let downforce = h.downforce_front != was.downforce_front || h.downforce_rear != was.downforce_rear;
     if let Some(ch) = c.chassis
         && own.mass > 0.0
@@ -712,23 +703,16 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>) {
             }
         }
     }
-    if let Some(s) = c.suspension
-        && suspension
+    if suspension
+        && let Some(s) = c.suspension
         && let Some(axles) = rd::<u64>(s + 0x08).filter(|&a| a > 0x10000)
     {
         for (i, a) in own.axles.iter().enumerate() {
             let at = axles + i as u64 * 0xf0;
-            // The first axle is the front one; the rest take the rear's numbers.
-            let height = if i == 0 { h.height_front } else { h.height_rear };
-            // Damping (bump and rebound together) and the anti-roll bars are one multiplier each, the same
-            // on every axle.
+            // Damping (bump and rebound together) and the anti-roll bars are one multiplier each, the same on
+            // every axle.
             wr(at + 0x08, a[0] * h.damping);
             wr(at + 0x0c, a[1] * h.damping);
-            // Ride height as REDLINE writes it: the raise up, the lower limit down by as much (in game the
-            // tyres move with it, the body does not).
-            wr(at + 0x9c, a[4] + height);
-            wr(at + 0x90, a[3] - height);
-            // The anti-roll bar.
             wr(at + 0xb8, a[5] * h.antiroll);
         }
     }

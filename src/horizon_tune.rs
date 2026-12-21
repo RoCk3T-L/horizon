@@ -36,7 +36,7 @@ pub struct Setup {
     pub h: Handling,
     /// Stance: the game's part picked per kind (`stance::KINDS`), none stock.
     pub stance: [Option<u32>; 7],
-    /// Free stance (camber, track, tyre width).
+    /// Free stance (camber, track).
     pub wheels: Wheels,
     /// dB added to the car's sounds.
     pub volume: f32,
@@ -125,13 +125,6 @@ fn load() -> State {
                                 h.downforce_front = x;
                                 h.downforce_rear = x;
                             }
-                            "hgtf" => h.height_front = opt(v).unwrap_or(0.0),
-                            "hgtr" => h.height_rear = opt(v).unwrap_or(0.0),
-                            "height" => {
-                                let x = opt(v).unwrap_or(0.0);
-                                h.height_front = x;
-                                h.height_rear = x;
-                            }
                             "gripf" => h.grip_front = opt(v).unwrap_or(1.0),
                             "gripr" => h.grip_rear = opt(v).unwrap_or(1.0),
                             // An older save: the whole box's ratio scaling, which the final drive now is.
@@ -155,14 +148,6 @@ fn load() -> State {
                             "camr" => setup.wheels.camber_rear = opt(v).unwrap_or(0.0),
                             "trkf" => setup.wheels.track_front = opt(v).unwrap_or(0.0),
                             "trkr" => setup.wheels.track_rear = opt(v).unwrap_or(0.0),
-                            "tywf" => setup.wheels.width_front = opt(v).unwrap_or(1.0),
-                            "tywr" => setup.wheels.width_rear = opt(v).unwrap_or(1.0),
-                            // An older save: one number for both axles.
-                            "tyw" => {
-                                let x = opt(v).unwrap_or(1.0);
-                                setup.wheels.width_front = x;
-                                setup.wheels.width_rear = x;
-                            }
                             "vol" => setup.volume = opt(v).unwrap_or(0.0),
                             "cam" => setup.cam = v.parse().unwrap_or(0).min(5),
                             "engine" => setup.engine = u32::from_str_radix(v.trim_start_matches("0x"), 16).ok(),
@@ -201,10 +186,9 @@ fn write(st: &State) {
         let hp = s.hp.map_or("-".to_owned(), |h| format!("{h:.0}"));
         let h = &s.h;
         let mut extra = format!(
-            " grip={:.2} gripf={:.2} gripr={:.2} steer={:.2} brake={:.2} handbrake={:.2} damping={:.2} antiroll={:.2} mass={:.2} dff={:.2} dfr={:.2} drag={:.2} hgtf={:.3} hgtr={:.3} final={:.2}",
+            " grip={:.2} gripf={:.2} gripr={:.2} steer={:.2} brake={:.2} handbrake={:.2} damping={:.2} antiroll={:.2} mass={:.2} dff={:.2} dfr={:.2} drag={:.2} final={:.2}",
             h.grip, h.grip_front, h.grip_rear, h.steer, h.brake, h.handbrake, h.damping, h.antiroll,
-            h.mass, h.downforce_front, h.downforce_rear, h.drag, h.height_front, h.height_rear,
-            h.final_drive
+            h.mass, h.downforce_front, h.downforce_rear, h.drag, h.final_drive
         );
         for (i, k) in h.ratios.iter().enumerate() {
             if (k - 1.0).abs() > 1e-3 {
@@ -237,8 +221,8 @@ fn write(st: &State) {
         }
         let wh = &s.wheels;
         extra += &format!(
-            " camf={:.1} camr={:.1} trkf={:.3} trkr={:.3} tywf={:.2} tywr={:.2} vol={:.0}",
-            wh.camber_front, wh.camber_rear, wh.track_front, wh.track_rear, wh.width_front, wh.width_rear, s.volume
+            " camf={:.1} camr={:.1} trkf={:.3} trkr={:.3} vol={:.0}",
+            wh.camber_front, wh.camber_rear, wh.track_front, wh.track_rear, s.volume
         );
         if s.cam > 0 {
             extra += &format!(" cam={}", s.cam);
@@ -360,10 +344,7 @@ fn push(st: &mut State) {
         handling::set(s.h);
     }
     if fresh || s.stance != was.stance {
-        // Wheel size is not offered (it did not work). Ride height is, an axle at a time.
-        let mut parts = s.stance;
-        parts[6] = None;
-        crate::bench_route::stance::set_all(parts);
+        crate::bench_route::stance::set_all(s.stance);
     }
     if fresh || s.wheels != was.wheels {
         crate::bench_route::wheels::set(s.wheels);
@@ -520,8 +501,7 @@ pub enum HRow {
     FrontAxle,
     DriveGripFront,
     DriveGripRear,
-    HeightFront,
-    HeightRear,
+    Height,
     Damping,
     AntiRoll,
     Mass,
@@ -552,8 +532,7 @@ impl HRow {
             HRow::FrontAxle => t.h_front_axle.to_owned(),
             HRow::DriveGripFront => t.h_drive_grip_front.to_owned(),
             HRow::DriveGripRear => t.h_drive_grip_rear.to_owned(),
-            HRow::HeightFront => t.h_height_front.to_owned(),
-            HRow::HeightRear => t.h_height_rear.to_owned(),
+            HRow::Height => t.h_height.to_owned(),
             HRow::Damping => t.h_damping.to_owned(),
             HRow::AntiRoll => t.h_antiroll.to_owned(),
             HRow::Mass => t.h_mass.to_owned(),
@@ -590,6 +569,7 @@ pub fn step_handling(row: HRow, up: bool) {
     let gears = own.gears as usize;
     change(|s| {
         let h = &mut s.h;
+        let stance = &mut s.stance;
         match row {
             HRow::Grip => step_mult(&mut h.grip, up, 0.05, 0.3, 3.0),
             HRow::GripFront => step_mult(&mut h.grip_front, up, 0.05, 0.3, 3.0),
@@ -605,8 +585,10 @@ pub fn step_handling(row: HRow, up: bool) {
             HRow::FrontAxle => step_abs(&mut h.front_drive[3], own.front_drive[3], up, 0.05, 0.0, 1.0),
             HRow::DriveGripFront => step_mult(&mut h.drive_grip_front, up, 0.1, 0.0, 3.0),
             HRow::DriveGripRear => step_mult(&mut h.drive_grip_rear, up, 0.1, 0.0, 3.0),
-            HRow::HeightFront => step_height(&mut h.height_front, up),
-            HRow::HeightRear => step_height(&mut h.height_rear, up),
+            HRow::Height => {
+                let kind = crate::bench_route::stance::SUSPENSION;
+                stance[kind] = crate::bench_route::stance::step(kind, stance[kind], up);
+            }
             HRow::Damping => step_mult(&mut h.damping, up, 0.1, 0.1, 10.0),
             HRow::AntiRoll => step_mult(&mut h.antiroll, up, 0.1, 0.0, 10.0),
             HRow::Mass => step_mult(&mut h.mass, up, 0.05, 0.5, 2.0),
@@ -651,9 +633,20 @@ fn apply_preset(p: u32, h: &mut Handling) {
     h.front_drive = front.map(Some);
 }
 
-/// One centimetre a step, between 15 cm down and 15 cm up.
-fn step_height(v: &mut f32, up: bool) {
-    *v = (((*v + if up { 0.01 } else { -0.01 }) * 100.0).round() / 100.0).clamp(-0.15, 0.15);
+/// A game mod-item row: stock, then the car's available items in the game's own order.
+fn stance_text(kind: usize, item: Option<u32>) -> (String, bool, f32) {
+    let t = lang::t();
+    let items = crate::bench_route::stance::offered(kind);
+    if items.is_empty() {
+        return (t.na.to_owned(), item.is_some(), -1.0);
+    }
+    match item {
+        None => (t.stock.to_owned(), false, 0.0),
+        Some(item) => match items.iter().position(|&candidate| candidate == item) {
+            Some(i) => (format!("{} / {}", i + 1, items.len()), true, (i + 1) as f32 / items.len() as f32),
+            None => (t.na.to_owned(), true, -1.0),
+        },
+    }
 }
 
 fn split(front: f32) -> String {
@@ -720,8 +713,7 @@ pub fn handling_text(row: HRow, s: &Setup) -> (String, bool, f32) {
         HRow::FrontAxle => abs_text(h.front_drive[3], own.map_or(0.0, |o| o.front_drive[3]), 0.0, 1.0),
         HRow::DriveGripFront => mult(h.drive_grip_front, 0.0, 3.0),
         HRow::DriveGripRear => mult(h.drive_grip_rear, 0.0, 3.0),
-        HRow::HeightFront => height_text(h.height_front),
-        HRow::HeightRear => height_text(h.height_rear),
+        HRow::Height => stance_text(crate::bench_route::stance::SUSPENSION, s.stance[crate::bench_route::stance::SUSPENSION]),
         HRow::Damping => mult(h.damping, 0.1, 10.0),
         HRow::AntiRoll => mult(h.antiroll, 0.0, 10.0),
         HRow::Mass => match own {
@@ -763,13 +755,6 @@ pub fn handling_text(row: HRow, s: &Setup) -> (String, bool, f32) {
     }
 }
 
-/// A ride height row's text and bar, in centimetres.
-fn height_text(v: f32) -> (String, bool, f32) {
-    let cm = (v * 100.0).round() as i32;
-    let t = lang::t();
-    (if cm == 0 { t.stock.to_owned() } else { fill(t.height, &[&format!("{cm:+}")]) }, cm != 0, (v + 0.15) / 0.3)
-}
-
 /// A free stance row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WRow {
@@ -777,8 +762,7 @@ pub enum WRow {
     CamberRear,
     TrackFront,
     TrackRear,
-    WidthFront,
-    WidthRear,
+    Width,
 }
 
 impl WRow {
@@ -789,8 +773,7 @@ impl WRow {
             WRow::CamberRear => t.w_camber_rear,
             WRow::TrackFront => t.w_track_front,
             WRow::TrackRear => t.w_track_rear,
-            WRow::WidthFront => t.w_width_front,
-            WRow::WidthRear => t.w_width_rear,
+            WRow::Width => t.w_width,
         }
     }
 }
@@ -802,13 +785,16 @@ fn step_to(v: &mut f32, up: bool, step: f32, lo: f32, hi: f32) {
 pub fn step_wheels(row: WRow, up: bool) {
     change(|s| {
         let w = &mut s.wheels;
+        let stance = &mut s.stance;
         match row {
             WRow::CamberFront => step_to(&mut w.camber_front, up, 0.5, -15.0, 15.0),
             WRow::CamberRear => step_to(&mut w.camber_rear, up, 0.5, -15.0, 15.0),
             WRow::TrackFront => step_to(&mut w.track_front, up, 0.005, -0.10, 0.25),
             WRow::TrackRear => step_to(&mut w.track_rear, up, 0.005, -0.10, 0.25),
-            WRow::WidthFront => step_to(&mut w.width_front, up, 0.05, 0.5, 2.5),
-            WRow::WidthRear => step_to(&mut w.width_rear, up, 0.05, 0.5, 2.5),
+            WRow::Width => {
+                let kind = crate::bench_route::stance::WHEEL_WIDTH;
+                stance[kind] = crate::bench_route::stance::step(kind, stance[kind], up);
+            }
         }
     });
 }
@@ -821,23 +807,12 @@ pub fn wheels_text(row: WRow, s: &Setup) -> (String, bool, f32) {
         let c = v * 100.0;
         (if c.abs() < 0.05 { t.stock.to_owned() } else { fill(t.height, &[&format!("{c:+.1}")]) }, c.abs() >= 0.05, (v + 0.10) / 0.35)
     };
-    let x = |v: f32, lo: f32, hi: f32| (if (v - 1.0).abs() < 1e-3 { t.stock.to_owned() } else { format!("x{v:.2}") }, (v - 1.0).abs() >= 1e-3, (v - lo) / (hi - lo));
-    // Tyre width reads in millimetres once the car's own is known: "275 MM" or "275 > 289 MM".
-    let width = |mult: f32, front: bool| {
-        let mm = |w: f32| if w < 10.0 { w * 1000.0 } else { w };
-        match crate::bench_route::wheels::own_width(front) {
-            Some(stock) if (mult - 1.0).abs() < 1e-3 => (format!("{:.0} MM", mm(stock)), false, (mult - 0.5) / 2.0),
-            Some(stock) => (format!("{:.0} > {:.0} MM", mm(stock), mm(stock * mult)), true, (mult - 0.5) / 2.0),
-            None => x(mult, 0.5, 2.5),
-        }
-    };
     match row {
         WRow::CamberFront => deg(w.camber_front),
         WRow::CamberRear => deg(w.camber_rear),
         WRow::TrackFront => cm(w.track_front),
         WRow::TrackRear => cm(w.track_rear),
-        WRow::WidthFront => width(w.width_front, true),
-        WRow::WidthRear => width(w.width_rear, false),
+        WRow::Width => stance_text(crate::bench_route::stance::WHEEL_WIDTH, s.stance[crate::bench_route::stance::WHEEL_WIDTH]),
     }
 }
 
