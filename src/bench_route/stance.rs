@@ -287,5 +287,10 @@ pub(super) fn tick(v: Entity) {
             tracing::info!(kind = KINDS[k].0, item = format!("{new:#010x}"), ok = r.is_ok(), "horizon stance: part on");
         }
         st.on[k] = want;
+        if k == SUSPENSION {
+            // The game moves the body only when it next looks at the car's place on the ground; ask it to
+            // now, or the body stands still while the wheels float or dig in until the car is driven.
+            let _ = super::call(super::SET_VEHICLE_ON_GROUND_PROPERLY, &[v.0[0], v.0[1], 0, 0, 0]);
+        }
     }
 }
