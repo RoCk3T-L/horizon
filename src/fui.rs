@@ -1,0 +1,394 @@
+//! The layer's own interface, in the style of a racing game's: slanted see-through boxes and condensed
+//! text (Fira Sans Condensed, SIL Open Font License 1.1, `fui/FONT-OFL.txt`) drawn with premultiplied alpha
+//! over the presented frame, after the driving gauge and before the layer's panels. The vehicle menu and the
+//! drift missions' panel (`larp_hle`) give it [`Layer`]s; it draws every frame what they last gave.
+//!
+//! Coordinates are in units of a 1080-line picture (scaled to the output's height), from an anchor point
+//! given as a share of the output's width and height.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+
+mod metrics {
+    include!("fui/metrics.rs");
+}
+use metrics::{ATLAS_H, ATLAS_W, EM, GLYPHS};
+
+const VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fui_vs.dxil"));
+const PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fui_ps.dxil"));
+const ATLAS: &[u8] = include_bytes!("fui/atlas.r8");
+const CONSTANTS: u32 = 8;
+/// An item's bytes in the list the shader reads (20 floats).
+const ITEM: u64 = 80;
+/// The lists: one a frame, this many in turn (more than the frames the GPU can be behind), each this many
+/// items at most.
+const RING: u64 = 8;
+const MOST: u64 = 4096;
+
+/// A typeface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Face {
+    /// Upright semibold: the menus' text.
+    Text,
+    /// Extra bold italic: titles and numbers.
+    Title,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Centre,
+    Right,
+}
+
+/// A thing drawn. Colours are straight (not premultiplied) RGBA, 0 to 1.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    /// A box (x, y its top left), its top `slant` units right of its bottom, its colour running from `top`
+    /// to `bottom`.
+    Box { x: f32, y: f32, w: f32, h: f32, slant: f32, top: [f32; 4], bottom: [f32; 4] },
+    /// Text standing on the baseline at y, `size` units to the em, aligned on x.
+    Text { x: f32, y: f32, size: f32, face: Face, align: Align, colour: [f32; 4], text: String },
+}
+
+/// What a client shows: items around an anchor point (shares of the output's width and height), their
+/// units times `scale` (1: a 1080-line picture's pixels).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layer {
+    pub anchor: [f32; 2],
+    pub scale: f32,
+    pub items: Vec<Item>,
+}
+
+/// The places a layer is kept, drawn in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    Menu = 1,
+}
+
+static LAYERS: [Mutex<Option<Layer>>; 2] = [const { Mutex::new(None) }; 2];
+static SHOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+/// What each layer holds, counted up by [`show`]/[`hide`]: the drawn items are laid out again only when
+/// one of these moved (a frame otherwise re-uses the last layout: the menu's own is not small).
+static VERSIONS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Shows `layer` in `slot` from the next present on.
+pub fn show(slot: Slot, layer: Layer) {
+    *LAYERS[slot as usize].lock().unwrap_or_else(|e| e.into_inner()) = Some(layer);
+    SHOWN[slot as usize].store(true, Ordering::Release);
+    VERSIONS[slot as usize].fetch_add(1, Ordering::AcqRel);
+}
+
+/// Shows nothing in `slot`.
+pub fn hide(slot: Slot) {
+    SHOWN[slot as usize].store(false, Ordering::Release);
+    *LAYERS[slot as usize].lock().unwrap_or_else(|e| e.into_inner()) = None;
+    VERSIONS[slot as usize].fetch_add(1, Ordering::AcqRel);
+}
+
+pub(crate) fn shown() -> bool {
+    SHOWN.iter().any(|s| s.load(Ordering::Acquire))
+}
+
+fn glyph(face: Face, c: char) -> &'static ([u16; 4], [i16; 2], f32) {
+    let i = (c as u32).wrapping_sub(32);
+    let i = if i < 95 { i as usize } else { ('?' as usize) - 32 };
+    &GLYPHS[face as usize][i]
+}
+
+/// How wide `text` is, in units, at `size` units to the em.
+pub fn measure(face: Face, size: f32, text: &str) -> f32 {
+    text.chars().map(|c| glyph(face, c).2).sum::<f32>() * size / EM[face as usize]
+}
+
+/// The items as the shader takes them, in target pixels.
+fn items(layer: &Layer, size: [u32; 2], out: &mut Vec<[f32; 20]>) {
+    let k = size[1] as f32 / 1080.0 * layer.scale;
+    let (ax, ay) = (layer.anchor[0] * size[0] as f32, layer.anchor[1] * size[1] as f32);
+    for item in &layer.items {
+        match item {
+            Item::Box { x, y, w, h, slant, top, bottom } => {
+                let mut v = [0f32; 20];
+                v[..4].copy_from_slice(&[ax + x * k, ay + y * k, w * k, h * k]);
+                v[8..12].copy_from_slice(top);
+                v[12..16].copy_from_slice(bottom);
+                v[16] = slant * k;
+                out.push(v);
+            }
+            Item::Text { x, y, size: em, face, align, colour, text } => {
+                let scale = em * k / EM[*face as usize];
+                let width = measure(*face, *em, text) * k;
+                let mut pen = ax + x * k - match align {
+                    Align::Left => 0.0,
+                    Align::Centre => width / 2.0,
+                    Align::Right => width,
+                };
+                let base = ay + y * k;
+                for c in text.chars() {
+                    let ([gx, gy, gw, gh], [left, top], advance) = *glyph(*face, c);
+                    if gw > 0 {
+                        let mut v = [0f32; 20];
+                        v[..4].copy_from_slice(&[
+                            pen + f32::from(left) * scale,
+                            base + f32::from(top) * scale,
+                            f32::from(gw) * scale,
+                            f32::from(gh) * scale,
+                        ]);
+                        v[4..8].copy_from_slice(&[f32::from(gx), f32::from(gy), f32::from(gw), f32::from(gh)]);
+                        v[8..12].copy_from_slice(colour);
+                        v[12..16].copy_from_slice(colour);
+                        out.push(v);
+                    }
+                    pen += advance * scale;
+                }
+            }
+        }
+    }
+}
+
+struct Pass {
+    root: ID3D12RootSignature,
+    atlas: ID3D12Resource,
+    ring: ID3D12Resource,
+    mapped: usize,
+    made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the mapping is written by one present at a time.
+unsafe impl Send for Pass {}
+// SAFETY: as above.
+unsafe impl Sync for Pass {}
+
+fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        if VS.is_empty() || PS.is_empty() {
+            tracing::warn!("interface: its shaders were not compiled (no dxc at build); not drawn");
+            return None;
+        }
+        match Pass::new(device) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::error!(error = %e, "interface: could not be made; not drawn");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+fn upload(device: &ID3D12Device, size: u64) -> windows::core::Result<ID3D12Resource> {
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: descriptions of live data through the call.
+    unsafe {
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            },
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            None,
+            &mut made,
+        )?;
+    }
+    made.ok_or_else(windows::core::Error::empty)
+}
+
+impl Pass {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
+        let srv = |register: u32| D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: register, RegisterSpace: 0 } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let params = [
+            srv(0),
+            srv(1),
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: CONSTANTS },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: 0,
+            pStaticSamplers: std::ptr::null(),
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        // SAFETY: descriptions of live data through each call; the copies stay inside the mappings.
+        unsafe {
+            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+            let blob = blob.ok_or_else(windows::core::Error::empty)?;
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            let atlas = upload(device, ATLAS.len().next_multiple_of(4) as u64)?;
+            let mut at = std::ptr::null_mut();
+            atlas.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut at))?;
+            std::ptr::copy_nonoverlapping(ATLAS.as_ptr(), at.cast::<u8>(), ATLAS.len());
+            atlas.Unmap(0, None);
+            let ring = upload(device, RING * MOST * ITEM)?;
+            let mut mapped = std::ptr::null_mut();
+            ring.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut mapped))?;
+            Ok(Pass { root, atlas, ring, mapped: mapped as usize, made: Mutex::default() })
+        }
+    }
+
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, p)) = made.iter().find(|m| m.0 == format.0) {
+            return p.clone();
+        }
+        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
+        let mut blending = D3D12_BLEND_DESC::default();
+        let t = &mut blending.RenderTarget[0];
+        t.BlendEnable = true.into();
+        t.SrcBlend = D3D12_BLEND_ONE;
+        t.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        t.BlendOp = D3D12_BLEND_OP_ADD;
+        t.SrcBlendAlpha = D3D12_BLEND_ONE;
+        t.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+        t.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        t.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        let mut targets = [DXGI_FORMAT_UNKNOWN; 8];
+        targets[0] = format;
+        // SAFETY: the description points at live data through the call.
+        let made_now = unsafe {
+            device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&self.root),
+                VS: code(VS),
+                PS: code(PS),
+                BlendState: blending,
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    DepthClipEnable: true.into(),
+                    ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                RTVFormats: targets,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            })
+        };
+        let pipeline = match made_now {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::error!(error = %e, format = format.0, "interface: no pipeline for this back buffer; not drawn");
+                None
+            }
+        };
+        made.push((format.0, pipeline.clone()));
+        pipeline
+    }
+}
+
+#[repr(C)]
+struct Constants {
+    target: [f32; 2],
+    hdr: f32,
+    white: f32,
+    atlas_w: u32,
+    atlas_h: u32,
+    pad: [f32; 2],
+}
+
+/// What the interface's white is worth on an HDR target (SDR reference white in nits).
+const HDR_WHITE_NITS: f32 = 203.0;
+
+/// Records the interface's draw into `list` over the render target `rtv` (of `size` and `format`, in the
+/// render target state). Sets the list's root signature, pipeline, target, viewport, scissor and topology
+/// and puts none of them back.
+pub(crate) fn record(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    rtv: windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+) {
+    struct Cache {
+        versions: [u64; 2],
+        size: [u32; 2],
+        all: Vec<[f32; 20]>,
+    }
+    static CACHE: Mutex<Cache> =
+        Mutex::new(Cache { versions: [u64::MAX; 2], size: [0; 2], all: Vec::new() });
+    // The menu does not change between inputs: lay it out again only when it did (or the target did).
+    let versions = [VERSIONS[0].load(Ordering::Acquire), VERSIONS[1].load(Ordering::Acquire)];
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.versions != versions || cache.size != size {
+        cache.all.clear();
+        for (slot, layer) in LAYERS.iter().enumerate() {
+            if !SHOWN[slot].load(Ordering::Acquire) {
+                continue;
+            }
+            if let Some(layer) = layer.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                items(layer, size, &mut cache.all);
+            }
+        }
+        cache.all.truncate(MOST as usize);
+        cache.versions = versions;
+        cache.size = size;
+    }
+    let count = cache.all.len();
+    if count == 0 {
+        return;
+    }
+    let Some(pass) = pass(device) else { return };
+    let Some(pipeline) = pass.pipeline(device, format) else { return };
+    static TURN: AtomicU64 = AtomicU64::new(0);
+    let turn = TURN.fetch_add(1, Ordering::Relaxed) % RING;
+    let offset = turn * MOST * ITEM;
+    // SAFETY: inside the ring's mapping (MOST items a turn); the GPU last read this turn RING frames ago.
+    unsafe {
+        std::ptr::copy_nonoverlapping(cache.all.as_ptr().cast::<u8>(), (pass.mapped as *mut u8).add(offset as usize), count * ITEM as usize);
+    }
+    drop(cache);
+    // An HDR10 target holds ST 2084 codes: write through the PQ curve.
+    let white = (format == DXGI_FORMAT_R10G10B10A2_UNORM).then_some(HDR_WHITE_NITS);
+    let constants = Constants {
+        target: [size[0] as f32, size[1] as f32],
+        hdr: if white.is_some() { 1.0 } else { 0.0 },
+        white: white.unwrap_or(0.0),
+        atlas_w: ATLAS_W,
+        atlas_h: ATLAS_H,
+        pad: [0.0; 2],
+    };
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(items = count, format = format.0, hdr = white.is_some(), "interface: drawn");
+    }
+    // SAFETY: an open list; the pass's own objects live as long as the process; the back buffer is a
+    // render target in that state (the caller's).
+    unsafe {
+        let target = rtv;
+        list.SetGraphicsRootSignature(&pass.root);
+        list.SetPipelineState(&pipeline);
+        list.SetGraphicsRootShaderResourceView(0, pass.ring.GetGPUVirtualAddress() + offset);
+        list.SetGraphicsRootShaderResourceView(1, pass.atlas.GetGPUVirtualAddress());
+        list.SetGraphicsRoot32BitConstants(2, CONSTANTS, (&raw const constants).cast(), 0);
+        list.OMSetRenderTargets(1, Some(&target), false, None);
+        list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: size[0] as f32, Height: size[1] as f32, MinDepth: 0.0, MaxDepth: 1.0 }]);
+        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+        list.DrawInstanced(6, count as u32, 0, 0);
+    }
+}

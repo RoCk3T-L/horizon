@@ -1,0 +1,875 @@
+//! HORIZON handling (experimental): the player's car's handling values, edited in memory.
+//!
+//! A car's handling is a set of typed components (chassis, wheels, suspension, downforce, ...) laid out as in
+//! the handling PSO. Stock cars point into the shared loaded data, so before an edit the component is cloned
+//! (its vtable's Clone, as the game does for a car with upgrades) and the car's component table is pointed at
+//! the copy: other cars of the model are left alone. See `~/modref/handling-re/REPORT.md` (2026-12-07).
+//!
+//! The path: the vehicle (from its script handle, as GET_ENTITY_MODEL's handler resolves it, under the
+//! natives' lock), its entity id (+0x9c), the wheel component (`get_veh_wheel_comp`), the first wheel object
+//! (+0x98, twice), its component table (+0x1168): pointer array +0x18, group count +0x20, groups +0x28 (0x90
+//! bytes: 16 control bytes, then 16 slots {u32 key, u32 index}). Components are told apart by their vtables.
+//!
+//! The wheels cache pointers to the components they were set up from, so after an edit they are set up again
+//! (the game's own wheel re-setup, `resetup`). The body's mass comes from the model's base record, not the
+//! car's own: not edited here.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use super::{BASE, Entity, guarded, readable};
+use std::sync::atomic::Ordering;
+use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+/// Offsets from the image base (build 1.0.2.1).
+const RESOLVE_ENTITY: usize = 0xc5_1680;
+const NATIVE_LOCK: usize = 0xaad_44e0;
+const LOCK_ENTER: usize = 0x4b40;
+const LOCK_LEAVE: usize = 0x4d9_dab0;
+const GET_WHEEL_COMP: usize = 0x515_d910;
+/// The handling component container (entity id → object; +0x60: "wheels need setting up again").
+const HANDLING_CONTAINER: usize = 0x4fe_37f0;
+/// The game's wheel refresh (wheel component, full): with full set it clears the wheels' cached component
+/// pointers and sets wheels and axles up again from the current components, then runs the steps the game
+/// always runs after (axle rebuild, the render notify): calling the inner re-setup (0x1458e5350) alone moved
+/// the tyres but not the body (2026-12-07, `~/modref/handling-re/height/HEIGHT.md`).
+const WHEEL_RESETUP: usize = 0x58e_5200;
+const VT_CHASSIS: usize = 0x655_9480;
+const VT_DOWNFORCE: usize = 0x655_94a0;
+const VT_WHEELS: usize = 0x655_94c0;
+const VT_SUSPENSION: usize = 0x655_94e0;
+const VT_DRIVETRAIN: usize = 0x655_9520;
+/// The gearbox update (build 1.0.2.1): its first argument is the transmission's runtime object. Nothing on
+/// the vehicle side points at that object, so it is learned here, once.
+const GEARBOX_UPDATE: usize = 0x519_9c60;
+/// The update's head: `push r15; push r14; push r13`.
+const GEARBOX_HEAD: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
+
+/// Our copy of the update's displaced head, then a jump back into it (0: not hooked).
+static GEARBOX_TRAMPOLINE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The transmission object the update last saw (any vehicle: the owner is checked where it is read).
+static GEARBOX_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The transmission object already logged.
+static GEARBOX_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What the menu asks of the player's car: multipliers of the car's own (1: stock), and set values where
+/// `Some`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Handling {
+    pub grip: f32,
+    /// Multipliers of the car's own tyre peak and sliding grip, an axle each (0: the front axle). The wheels
+    /// component's tyre table holds one entry per axle (two on every car logged so far), so this is as split
+    /// as the game's own data allows: there is no per-surface grip in the handling components.
+    pub grip_front: f32,
+    pub grip_rear: f32,
+    pub steer: f32,
+    pub brake: f32,
+    pub handbrake: f32,
+    /// Multiplier of the car's own bump (compression) and rebound damping: one number, every axle.
+    pub damping: f32,
+    /// Multiplier of the car's own anti-roll bars: one number, every axle.
+    pub antiroll: f32,
+    pub mass: f32,
+    /// Multipliers of the car's own downforce coefficients, an axle each (0: the front axle).
+    pub downforce_front: f32,
+    pub downforce_rear: f32,
+    /// Multiplier of the car's own air drag coefficient (the chassis' +0x0c).
+    pub drag: f32,
+    /// Ride height change, metres (positive: higher), an axle each (0: the front axle).
+    pub height_front: f32,
+    pub height_rear: f32,
+    /// Share of braking at the front (0 to 1).
+    pub brake_bias: Option<f32>,
+    /// Share of drive at the front (0 RWD, 1 FWD).
+    pub drive_bias: Option<f32>,
+    /// The front axle's drive setup as the game keeps it: coupling (+0x70), preload (+0x74), lock (+0x78)
+    /// and axle drive (+0x114). None keeps the car's own, or the AWD set the power split puts in.
+    pub front_drive: [Option<f32>; 4],
+    /// Multipliers of the car's own front / rear drive grip (+0x88, +0x8c).
+    pub drive_grip_front: f32,
+    pub drive_grip_rear: f32,
+    /// Multiplier of every forward gear: the final drive (1: the car's own; above: shorter, below: longer).
+    pub final_drive: f32,
+    /// Per forward gear (the first gear first): multiplier of that gear's own ratio.
+    pub ratios: [f32; 8],
+    /// Per forward gear: the engine speed the gear shifts up at, RPM (0: the car's own).
+    pub shift_rpm: [f32; 8],
+    /// Offset added to the chassis' centre of mass, metres along the car (positive: towards the rear).
+    pub com: f32,
+    /// Offset added to the chassis' centre of mass, metres up.
+    pub com_up: f32,
+}
+
+/// RPM in a radian a second (the gearbox tables are angular speeds).
+pub const RPM_PER_RAD_S: f32 = 60.0 / std::f32::consts::TAU;
+
+pub const STOCK: Handling = Handling {
+    grip: 1.0,
+    grip_front: 1.0,
+    grip_rear: 1.0,
+    steer: 1.0,
+    brake: 1.0,
+    handbrake: 1.0,
+    damping: 1.0,
+    antiroll: 1.0,
+    mass: 1.0,
+    downforce_front: 1.0,
+    downforce_rear: 1.0,
+    drag: 1.0,
+    height_front: 0.0,
+    height_rear: 0.0,
+    brake_bias: None,
+    drive_bias: None,
+    front_drive: [None; 4],
+    drive_grip_front: 1.0,
+    drive_grip_rear: 1.0,
+    final_drive: 1.0,
+    ratios: [1.0; 8],
+    shift_rpm: [0.0; 8],
+    com: 0.0,
+    com_up: 0.0,
+};
+
+/// The car's own values, for the menu to show.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stock {
+    pub steer_deg: f32,
+    pub brake_bias: f32,
+    pub drive_bias: f32,
+    pub mass_kg: f32,
+    /// The transmission's forward gear count (0 until its object has been seen).
+    pub gears: u32,
+    /// Per forward gear: the car's own ratio.
+    pub ratios: [f32; 8],
+    /// Per forward gear: the car's own up-shift speed, RPM (0 where none).
+    pub shift_rpm: [f32; 8],
+    /// The engine's top speed, RPM (0: not known; the menu then offers its own ceiling).
+    pub shift_top: f32,
+    /// The front axle's drive setup (coupling, preload, lock, axle drive), as the car carries it.
+    pub front_drive: [f32; 4],
+    /// The car's own front / rear drive grip (+0x88, +0x8c).
+    pub drive_grip: [f32; 2],
+}
+
+#[derive(Clone, Copy)]
+struct Comps {
+    chassis: Option<u64>,
+    wheels: Option<u64>,
+    suspension: Option<u64>,
+    downforce: Option<u64>,
+}
+
+/// One car's stock values (read from its components before any edit).
+#[derive(Clone, Default)]
+struct Own {
+    mass: f32,
+    steer: f32,
+    drive_bias: f32,
+    brake: f32,
+    brake_bias: f32,
+    handbrake: f32,
+    /// Per tyre entry: (peak, sliding).
+    tyres: Vec<(f32, f32)>,
+    /// The wheels block's drive shares and front axle drive setup: +0x64, +0x68, +0x70, +0x74, +0x78,
+    /// +0x114. A car that drives one axle only has zeros in +0x70..+0x78 and +0x114 (2026-12-20 dump:
+    /// the AWD car 0.48/1.52/0.7/0.7/1.0/0.5, the rear-drive cars 0/1/0/0/0/0).
+    awd: [f32; 6],
+    /// The car's own front / rear drive grip (+0x88, +0x8c).
+    drive_grip: [f32; 2],
+    /// Per suspension axle: (comp damp, rebound damp, upper, lower, raise, anti-roll).
+    axles: Vec<[f32; 7]>,
+    /// The engine's top speed, RPM (0 when the transmission said nothing usable): what a shift point can
+    /// be set up to.
+    max_rpm: f32,
+    /// The downforce component's two coefficients, the front axle first, and its last fields (probe only).
+    downforce: [f32; 2],
+    /// The chassis' centre of mass along the car, metres (the second component of its offset).
+    com: f32,
+    /// The chassis' centre of mass height, metres (the third component).
+    com_up: f32,
+    /// The chassis' air drag coefficient (+0x0c).
+    drag: f32,
+    /// The car's transmission object, once the hook has seen it, with its tables as they were.
+    gearbox: u64,
+    gears: u32,
+    ratios: Vec<f32>,
+    ups: Vec<f32>,
+}
+
+struct Car {
+    vehicle: Entity,
+    ptr: u64,
+    own: Own,
+    /// The components as the car's table holds them (updated as each is made the car's own), kept here so
+    /// that an edit costs no game call at all: the table is looked at once, when the car is entered.
+    comps: Comps,
+    /// The table's slots as they were read then, for making the components the car's own.
+    slots: Vec<(u64, u64)>,
+    /// Components already made the car's own (cloned).
+    owned: Vec<u64>,
+    applied: Option<Handling>,
+    /// When the wheels are set up again (a burst of edits is left to settle first).
+    resetup_at: Option<Instant>,
+}
+
+/// How long the edits are left to settle before the wheels are set up again: the game's re-setup is what
+/// costs a frame, so a held slider pays it once, at the end.
+const RESETUP_AFTER: Duration = Duration::from_millis(500);
+
+static WANT: Mutex<(Handling, u64)> = Mutex::new((STOCK, 0));
+static CAR: Mutex<Option<Car>> = Mutex::new(None);
+static STOCK_SEEN: Mutex<Option<Stock>> = Mutex::new(None);
+static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The handling asked for the player's car.
+pub fn set(h: Handling) {
+    let mut want = WANT.lock().unwrap_or_else(|e| e.into_inner());
+    if want.0 != h {
+        *want = (h, want.1 + 1);
+    }
+}
+
+/// The player's car's own values, once read.
+pub fn stock() -> Option<Stock> {
+    *STOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn base() -> u64 {
+    BASE.load(Ordering::Relaxed) as u64
+}
+
+fn rd<T: Copy>(at: u64) -> Option<T> {
+    // SAFETY: checked readable (committed, not guarded) for its size first.
+    readable(at, std::mem::size_of::<T>()).then(|| unsafe { (at as *const T).read_unaligned() })
+}
+
+fn wr(at: u64, v: f32) -> bool {
+    if !readable(at, 4) {
+        return false;
+    }
+    // SAFETY: a mapped address of a component of the player's car (its own copy, made below).
+    unsafe { (at as *mut f32).write_unaligned(v) };
+    true
+}
+
+fn call1(rva: usize, a: u64) -> Option<u64> {
+    // SAFETY: a function of this build taking one argument, under the route's exception guard.
+    unsafe { guarded(base() as usize + rva, a as usize, 0) }.ok()
+}
+
+/// The vehicle's object from its script handle (as GET_ENTITY_MODEL's handler does, under its lock).
+pub(super) fn vehicle_ptr(v: Entity) -> Option<u64> {
+    let handle = Box::new(v.0);
+    let lock = base() + NATIVE_LOCK as u64;
+    call1(LOCK_ENTER, lock)?;
+    let p = call1(RESOLVE_ENTITY, handle.as_ptr() as u64);
+    let _ = call1(LOCK_LEAVE, lock);
+    p.filter(|&p| p > 0x10000)
+}
+
+/// The car's component table: (pointer array, group count, groups).
+fn table(veh: u64) -> Option<(u64, u32, u64)> {
+    let id: u32 = rd(veh + 0x9c)?;
+    let wc = call1(GET_WHEEL_COMP, u64::from(id)).filter(|&w| w > 0x10000)?;
+    let w0: u64 = rd(rd::<u64>(wc + 0x98)?)?;
+    let c: u64 = rd(w0 + 0x1168)?;
+    let arr: u64 = rd(c + 0x18)?;
+    let groups: u32 = rd(c + 0x20)?;
+    let gp: u64 = rd(c + 0x28)?;
+    (arr > 0x10000 && gp > 0x10000 && groups > 0 && groups <= 64).then_some((arr, groups, gp))
+}
+
+/// Every slot of the table: (the array slot's address, the component).
+fn slots(veh: u64) -> Vec<(u64, u64)> {
+    let Some((arr, groups, gp)) = table(veh) else { return Vec::new() };
+    let mut out = Vec::new();
+    for g in 0..u64::from(groups) {
+        let group = gp + g * 0x90;
+        for i in 0..16u64 {
+            let Some(ctrl) = rd::<u8>(group + i) else { continue };
+            if ctrl & 0x80 != 0 {
+                continue;
+            }
+            let Some(index) = rd::<u32>(group + 16 + i * 8 + 4) else { continue };
+            let at = arr + u64::from(index) * 8;
+            if let Some(comp) = rd::<u64>(at).filter(|&c| c > 0x10000) {
+                out.push((at, comp));
+            }
+        }
+    }
+    out
+}
+
+fn kind(comp: u64) -> Option<usize> {
+    let vt: u64 = rd(comp)?;
+    let rva = vt.checked_sub(base())? as usize;
+    [VT_CHASSIS, VT_WHEELS, VT_SUSPENSION, VT_DOWNFORCE].iter().position(|&k| k == rva)
+}
+
+fn comps(veh: u64) -> (Comps, Vec<(u64, u64)>) {
+    let slots = slots(veh);
+    let mut c = Comps { chassis: None, wheels: None, suspension: None, downforce: None };
+    for &(_, comp) in &slots {
+        match kind(comp) {
+            Some(0) => c.chassis = Some(comp),
+            Some(1) => c.wheels = Some(comp),
+            Some(2) => c.suspension = Some(comp),
+            Some(3) => c.downforce = Some(comp),
+            _ => {}
+        }
+    }
+    (c, slots)
+}
+
+/// `n` floats from `at`, for the probe's log lines.
+fn floats(at: u64, n: usize) -> String {
+    let mut s = String::new();
+    for i in 0..n {
+        let Some(v) = rd::<f32>(at + i as u64 * 4) else { break };
+        if i > 0 {
+            s.push(' ');
+        }
+        s.push_str(&format!("{v:.4}"));
+    }
+    s
+}
+
+/// The gearbox update's hook: notes the transmission object, then runs the displaced head and the rest of
+/// the update through the trampoline. It changes nothing (read-only evidence, first).
+///
+/// # Safety
+/// Runs in the game's physics path; the trampoline is ours and the object is only read.
+unsafe extern "system" fn gearbox_hook(gb: u64, a: f32, b: f32, c: f32) {
+    GEARBOX_SEEN.store(gb, Ordering::Relaxed);
+    let trampoline = GEARBOX_TRAMPOLINE.load(Ordering::Relaxed);
+    if trampoline == 0 {
+        return;
+    }
+    // SAFETY: the update takes (object, f32, f32, f32) and the trampoline is its displaced head.
+    let rest = unsafe { std::mem::transmute::<usize, extern "system" fn(u64, f32, f32, f32)>(trampoline) };
+    rest(gb, a, b, c);
+}
+
+/// A 64 KB page of ours inside a ±2 GB reach of `near`, or null: a `jmp rel32` from the image can only
+/// reach that far, and this mod is mapped far away (the first attempt with a plain rel32 from our own code
+/// was out of reach, 2026-12-19).
+fn page_near(near: usize) -> *mut u8 {
+    for i in 1..0x2000u64 {
+        for dir in [1i64, -1] {
+            let cand = (near as i64 + dir * i as i64 * 0x1_0000) as usize;
+            if cand < 0x1_0000 {
+                continue;
+            }
+            // SAFETY: an address hint only: the allocation is refused if the range is taken.
+            let p = unsafe {
+                VirtualAlloc(cand as *const _, 0x1_0000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+            };
+            if !p.is_null() {
+                return p.cast();
+            }
+        }
+    }
+    std::ptr::null_mut()
+}
+
+/// Hooks the gearbox update when the image is the build these offsets are for and its head is unchanged.
+///
+/// # Safety
+/// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
+pub(super) unsafe fn install_gearbox_hook(base: usize, size: usize) {
+    if GEARBOX_UPDATE + 0x20 > size {
+        tracing::warn!("horizon probe: the gearbox update is outside the image; not hooked");
+        return;
+    }
+    let at = base + GEARBOX_UPDATE;
+    // SAFETY: inside the mapped image (checked above).
+    let head = unsafe { std::slice::from_raw_parts(at as *const u8, GEARBOX_HEAD.len()) };
+    if head != GEARBOX_HEAD {
+        tracing::warn!(head = %head.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "), "horizon probe: the gearbox update is not as 1.0.2.1 has it; not hooked");
+        return;
+    }
+    // SAFETY: a fresh page of our own for the trampoline.
+    let trampoline = unsafe {
+        VirtualAlloc(std::ptr::null(), 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+    }
+    .cast::<u8>();
+    if trampoline.is_null() {
+        tracing::warn!("horizon probe: no memory for the gearbox hook");
+        return;
+    }
+    // SAFETY: our page: the displaced head, then a jump back to just after it.
+    unsafe {
+        std::ptr::copy_nonoverlapping(head.as_ptr(), trampoline, head.len());
+        let mut back = [0xffu8, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        back[6..].copy_from_slice(&((at + head.len()) as u64).to_le_bytes());
+        std::ptr::copy_nonoverlapping(back.as_ptr(), trampoline.add(head.len()), back.len());
+    }
+    GEARBOX_TRAMPOLINE.store(trampoline as usize, Ordering::Relaxed);
+    // A stub near the image that jumps to us by absolute address: our own code is too far for a rel32.
+    let stub = page_near(at);
+    if stub.is_null() {
+        tracing::warn!("horizon probe: no page near the image for the gearbox hook; not hooked");
+        return;
+    }
+    // SAFETY: our page (allocated above): `jmp qword ptr [rip+0]` then the address.
+    unsafe {
+        let mut jump = [0xffu8, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        jump[6..].copy_from_slice(&(gearbox_hook as unsafe extern "system" fn(u64, f32, f32, f32) as usize as u64).to_le_bytes());
+        std::ptr::copy_nonoverlapping(jump.as_ptr(), stub, jump.len());
+    }
+    let mut patch = [0x90u8; 6];
+    patch[0] = 0xe9;
+    let rel = stub as i64 - (at + 5) as i64;
+    let Ok(rel) = i32::try_from(rel) else {
+        tracing::warn!("horizon probe: the gearbox stub is out of reach; not hooked");
+        return;
+    };
+    patch[1..5].copy_from_slice(&rel.to_le_bytes());
+    let mut old = 0;
+    // SAFETY: the update's head (checked above), made writable for the write and put back.
+    unsafe {
+        if VirtualProtect(at as *const _, patch.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            tracing::warn!("horizon probe: the gearbox update would not become writable; not hooked");
+            return;
+        }
+        std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, patch.len());
+        VirtualProtect(at as *const _, patch.len(), old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, patch.len());
+    }
+    tracing::info!(stub = format!("{:#x}", stub as usize), "horizon probe: the gearbox update is hooked (read-only: the transmission object is only noted)");
+}
+
+/// What the transmission object holds, once per car, against the car's own drivetrain component.
+fn probe_gearbox(veh: u64) {
+    let gb = GEARBOX_SEEN.load(Ordering::Relaxed);
+    if gb <= 0x10000 || GEARBOX_LOGGED.load(Ordering::Relaxed) == gb {
+        return;
+    }
+    let owner = rd::<u64>(gb).unwrap_or(0);
+    if owner != veh {
+        return;
+    }
+    GEARBOX_LOGGED.store(gb, Ordering::Relaxed);
+    let settings = rd::<u64>(gb + 0x08).unwrap_or(0);
+    let drivetrain = slots(veh)
+        .into_iter()
+        .filter(|&(_, c)| rd::<u64>(c).and_then(|vt| vt.checked_sub(base())).is_some_and(|r| r as usize == VT_DRIVETRAIN))
+        .map(|(_, c)| c)
+        .next()
+        .unwrap_or(0);
+    let table = |off: u64, first: usize| -> String {
+        let Some(p) = rd::<u64>(gb + off).filter(|&p| p > 0x10000) else { return format!("{off:#x}:none") };
+        format!("{off:#x}:{p:#x} {}", floats(p, first))
+    };
+    tracing::info!(
+        gearbox = format!("{gb:#x}"),
+        settings = format!("{settings:#x}"),
+        drivetrain = format!("{drivetrain:#x}"),
+        settings_is_drivetrain = settings == drivetrain,
+        ratios = %table(0x28, 10),
+        down = %table(0x38, 10),
+        up = %table(0x48, 10),
+        gears = rd::<u32>(gb + 0xd4).unwrap_or(0),
+        gear = rd::<u32>(gb + 0xc4).unwrap_or(0),
+        target = rd::<u32>(gb + 0xcc).unwrap_or(0),
+        state = %floats(gb + 0xa0, 0x0c),
+        "horizon probe: gearbox"
+    );
+}
+
+/// Reads the car's gearbox tables once the hook has seen its transmission object: the ratios at `+0x28` and
+/// the per-gear up-shift speeds at `+0x48`, both eight entries (0 the reverse gear, the forward gears after
+/// it, `+0xd4` the count). Kept as they were, so every edit is a multiplier of the car's own.
+fn learn_gearbox(car: &mut Car) {
+    if car.own.gearbox != 0 {
+        return;
+    }
+    let gb = GEARBOX_SEEN.load(Ordering::Relaxed);
+    if gb <= 0x10000 || rd::<u64>(gb).unwrap_or(0) != car.ptr {
+        return;
+    }
+    let gears = rd::<u32>(gb + 0xd4).unwrap_or(0).clamp(1, 8);
+    let Some(ratios) = rd::<u64>(gb + 0x28).filter(|&p| p > 0x10000) else { return };
+    let Some(ups) = rd::<u64>(gb + 0x48).filter(|&p| p > 0x10000) else { return };
+    car.own.ratios = (0..u64::from(gears)).map(|i| rd::<f32>(ratios + i * 4).unwrap_or(0.0)).collect();
+    car.own.ups = (0..u64::from(gears)).map(|i| rd::<f32>(ups + i * 4).unwrap_or(0.0)).collect();
+    car.own.gears = gears;
+    car.own.gearbox = gb;
+    // The engine's top speed sits in the transmission's state block (the sixth float after +0xa0): every
+    // up-shift speed logged stays under it, so it is what a shift point can be raised to.
+    car.own.max_rpm = rd::<f32>(gb + 0xb8).filter(|&r| (1000.0..=15000.0).contains(&r)).unwrap_or(0.0);
+    let (count, stock_ratios, stock_rpm) = gear_stock(&car.own);
+    let top = car.own.max_rpm;
+    if let Some(st) = STOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        st.gears = count;
+        st.ratios = stock_ratios;
+        st.shift_rpm = stock_rpm;
+        st.shift_top = top;
+    }
+    tracing::info!(gearbox = format!("{gb:#x}"), gears, top, ratios = ?car.own.ratios, up = ?car.own.ups, "horizon probe: the car's gearbox tables read");
+}
+
+/// The forward gears' stock values: their count, their ratios and their up-shift speeds in RPM (0 where the
+/// game's table holds nothing).
+fn gear_stock(own: &Own) -> (u32, [f32; 8], [f32; 8]) {
+    let mut ratios = [0.0f32; 8];
+    let mut rpm = [0.0f32; 8];
+    // The tables' entry 0 is the reverse gear, the forward gears after it.
+    let forward = own.ratios.len().saturating_sub(1).min(8);
+    for i in 0..forward {
+        let table = i + 1;
+        ratios[i] = own.ratios[table];
+        // The last forward gear has no gear above it: the game puts a "never" value in its entry, left alone.
+        if i + 1 < forward
+            && let Some(&u) = own.ups.get(table)
+            && u > 0.0
+        {
+            rpm[i] = u * RPM_PER_RAD_S;
+        }
+    }
+    (forward as u32, ratios, rpm)
+}
+
+/// Writes the asked gear ratios and shift points over the car's own (the forward gears only: the reverse
+/// gear, index 0, is left as it is, and so is the top gear's up-shift entry, the game's "never" mark).
+fn write_gearbox(own: &Own, h: &Handling) {
+    if own.gearbox == 0 {
+        return;
+    }
+    let Some(ratios) = rd::<u64>(own.gearbox + 0x28).filter(|&p| p > 0x10000) else { return };
+    let Some(ups) = rd::<u64>(own.gearbox + 0x48).filter(|&p| p > 0x10000) else { return };
+    let forward = own.ratios.len().saturating_sub(1).min(8);
+    for i in 0..forward {
+        let table = i + 1;
+        wr(ratios + table as u64 * 4, own.ratios[table] * h.final_drive * h.ratios[i]);
+        let Some(&u) = own.ups.get(table) else { continue };
+        if i + 1 < forward {
+            // Nothing shifts up past the engine's own top speed, whatever an older save asked.
+            let rpm = h.shift_rpm[i];
+            let rpm = if rpm > 0.0 && own.max_rpm > 1000.0 { rpm.min(own.max_rpm) } else { rpm };
+            wr(ups + table as u64 * 4, if rpm > 0.0 { rpm / RPM_PER_RAD_S } else { u });
+        }
+    }
+}
+
+/// Whether a component is a heap copy (a car's own): the game's heap header before it holds the low half
+/// of its own address.
+fn is_own(comp: u64) -> bool {
+    rd::<u32>(comp - 0x10).is_some_and(|h| h == (comp - 0x10) as u32)
+}
+
+/// Makes the component at array slot `at` the car's own (cloned, the slot pointed at the copy); its address.
+fn make_own(at: u64, comp: u64, owned: &mut Vec<u64>) -> Option<u64> {
+    if owned.contains(&comp) || is_own(comp) {
+        return Some(comp);
+    }
+    let vt: u64 = rd(comp)?;
+    let clone: u64 = rd(vt + 0x18)?;
+    let rva = clone.checked_sub(base())? as usize;
+    let copy = call1(rva, comp).filter(|&c| c > 0x10000 && kind(c) == kind(comp))?;
+    // SAFETY: the car's component array slot (read above), pointed at the game-made copy.
+    unsafe { (at as *mut u64).write_unaligned(copy) };
+    owned.push(copy);
+    tracing::info!(component = format!("{comp:#x}"), copy = format!("{copy:#x}"), "horizon handling: component made the car's own");
+    Some(copy)
+}
+
+fn read_own(c: &Comps) -> Option<Own> {
+    let w = c.wheels?;
+    let mut own = Own {
+        mass: c.chassis.and_then(|ch| rd(ch + 0x08)).unwrap_or(0.0),
+        steer: rd(w + 0x08)?,
+        drive_bias: rd(w + 0x60)?,
+        awd: [
+            rd(w + 0x64)?,
+            rd(w + 0x68)?,
+            rd(w + 0x70)?,
+            rd(w + 0x74)?,
+            rd(w + 0x78)?,
+            rd(w + 0x114)?,
+        ],
+        drive_grip: [rd(w + 0x88)?, rd(w + 0x8c)?],
+        brake: rd(w + 0xb4)?,
+        brake_bias: rd(w + 0xb8)?,
+        handbrake: rd(w + 0xcc)?,
+        downforce: [
+            c.downforce.and_then(|d| rd(d + 0x08)).unwrap_or(0.0),
+            c.downforce.and_then(|d| rd(d + 0x0c)).unwrap_or(0.0),
+        ],
+        com: c.chassis.and_then(|ch| rd(ch + 0x28)).unwrap_or(0.0),
+        com_up: c.chassis.and_then(|ch| rd(ch + 0x2c)).unwrap_or(0.0),
+        drag: c.chassis.and_then(|ch| rd(ch + 0x0c)).unwrap_or(0.0),
+        ..Own::default()
+    };
+    let tyres: u64 = rd(w + 0x1f8)?;
+    let n: u16 = rd(w + 0x200)?;
+    if tyres > 0x10000 && n <= 8 {
+        for i in 0..u64::from(n) {
+            let e = tyres + i * 0x34;
+            own.tyres.push((rd(e + 0x24)?, rd(e + 0x28)?));
+        }
+    }
+    if let Some(s) = c.suspension {
+        let axles: u64 = rd(s + 0x08)?;
+        let n: u16 = rd(s + 0x10)?;
+        if axles > 0x10000 && n <= 8 {
+            for i in 0..u64::from(n) {
+                let a = axles + i * 0xf0;
+                own.axles.push([rd(a + 0x08)?, rd(a + 0x0c)?, rd(a + 0x8c)?, rd(a + 0x90)?, rd(a + 0x9c)?, rd(a + 0xb4)?, rd(a + 0xb8)?]);
+            }
+        }
+    }
+    Some(own)
+}
+
+/// Writes `h` over the car's own values into its (own) components.
+fn write(c: &Comps, own: &Own, h: &Handling) {
+    if let Some(ch) = c.chassis
+        && own.mass > 0.0
+    {
+        wr(ch + 0x08, own.mass * h.mass);
+        // The air drag the chassis was built with.
+        if own.drag > 0.0 {
+            wr(ch + 0x0c, own.drag * h.drag);
+        }
+        // The centre of mass: the second component of the chassis' offset runs along the car (towards the
+        // rear when positive), the third up. The first (the side) is left alone.
+        wr(ch + 0x28, own.com + h.com);
+        wr(ch + 0x2c, own.com_up + h.com_up);
+    }
+    if let Some(w) = c.wheels {
+        let lock = (own.steer * h.steer).clamp(0.1, 1.4);
+        wr(w + 0x08, lock);
+        wr(w + 0x0c, 1.0 / lock);
+        if own.drive_bias >= 0.0 {
+            // The bias, and the front / rear shares the game derives from it at load (0: RWD 0/1; up to
+            // 0.99: 2b / 2-2b; else FWD 1/0).
+            let b = h.drive_bias.unwrap_or(own.drive_bias).clamp(0.0, 1.0);
+            let (front, rear) = if b < 0.01 { (0.0, 1.0) } else if b <= 0.99 { (2.0 * b, 2.0 - 2.0 * b) } else { (1.0, 0.0) };
+            wr(w + 0x60, b);
+            wr(w + 0x64, front);
+            wr(w + 0x68, rear);
+            // Sharing the drive is not enough on a car built for one axle: the front axle's own drive setup
+            // (+0x70, +0x74, +0x78, +0x114) is all zeros there, and the front wheels take next to no torque
+            // however the shares are set. While the split is off the car's own, an AWD car's setup is put in
+            // (0.7 / 0.7 / 1.0 / 0.5, 2026-12-20 dump); back at the car's own, its own values return.
+            let auto = if b > 0.01 && b < 0.99 && own.awd[2] <= 0.0 {
+                [0.7, 0.7, 1.0, 0.5]
+            } else {
+                [own.awd[2], own.awd[3], own.awd[4], own.awd[5]]
+            };
+            for (i, at) in [0x70u64, 0x74, 0x78, 0x114].into_iter().enumerate() {
+                wr(w + at, h.front_drive[i].unwrap_or(auto[i]));
+            }
+        }
+        // The drive grip the car was set up with, an axle each (0: the front axle).
+        if own.drive_grip[0] > 0.0 {
+            wr(w + 0x88, own.drive_grip[0] * h.drive_grip_front);
+        }
+        if own.drive_grip[1] > 0.0 {
+            wr(w + 0x8c, own.drive_grip[1] * h.drive_grip_rear);
+        }
+        wr(w + 0xb4, own.brake * h.brake);
+        wr(w + 0xb8, h.brake_bias.unwrap_or(own.brake_bias).clamp(0.0, 1.0));
+        wr(w + 0xcc, own.handbrake * h.handbrake);
+        if let Some(tyres) = rd::<u64>(w + 0x1f8).filter(|&t| t > 0x10000) {
+            for (i, (peak, sliding)) in own.tyres.iter().enumerate() {
+                // One table entry an axle, the front first: each takes its own multiplier.
+                let axle = if i == 0 { h.grip_front } else { h.grip_rear };
+                let k = h.grip * axle;
+                let e = tyres + i as u64 * 0x34;
+                wr(e + 0x24, peak * k);
+                wr(e + 0x28, sliding * k);
+            }
+        }
+    }
+    if let Some(s) = c.suspension
+        && let Some(axles) = rd::<u64>(s + 0x08).filter(|&a| a > 0x10000)
+    {
+        for (i, a) in own.axles.iter().enumerate() {
+            let at = axles + i as u64 * 0xf0;
+            // The first axle is the front one; the rest take the rear's numbers.
+            let height = if i == 0 { h.height_front } else { h.height_rear };
+            // Damping (bump and rebound together) and the anti-roll bars are one multiplier each, the same
+            // on every axle.
+            wr(at + 0x08, a[0] * h.damping);
+            wr(at + 0x0c, a[1] * h.damping);
+            // Ride height as the game's own mod does it: raise up, the lower limit down by as much.
+            wr(at + 0x9c, a[4] + height);
+            wr(at + 0x90, a[3] - height);
+            // +0xb8 is the anti-roll bar on every car (the field that differs front to rear in the dumps of
+            // 2026-12-20). The spring rate beside it (+0xb4) is left stock: the physics showed no response
+            // to it at any value.
+            wr(at + 0xb8, a[6] * h.antiroll);
+        }
+    }
+    if let Some(d) = c.downforce {
+        // The two coefficients the car's own downforce block starts with, the front one first. (Which of
+        // them the game weights how is not known yet: the probe logs the whole block each car.)
+        if own.downforce[0] > 0.0 {
+            wr(d + 0x08, own.downforce[0] * h.downforce_front);
+        }
+        if own.downforce[1] > 0.0 {
+            wr(d + 0x0c, own.downforce[1] * h.downforce_rear);
+        }
+    }
+}
+
+/// Sets the car's wheels up again from its (now own) components: the wheels and axles cache pointers to
+/// the components they were set up from (wheel +0x1170 the wheels component, +0x1178 its tyre entry, axle
+/// +0x08 its suspension entry), so a change only reaches them this way (`~/modref/handling-re/live/LIVE.md`).
+fn resetup(veh: u64) {
+    let Some(id) = rd::<u32>(veh + 0x9c) else { return };
+    let Some(wc) = call1(GET_WHEEL_COMP, u64::from(id)).filter(|&w| w > 0x10000) else { return };
+    // The container's flag first: a later rebuild by the game then sets the wheels up again too (without it
+    // they would keep pointers to the freed copies).
+    if let Some(hc) = call1(HANDLING_CONTAINER, u64::from(id)).filter(|&h| h > 0x10000)
+        && readable(hc + 0x60, 1)
+    {
+        // SAFETY: the container's flag byte (readable above).
+        unsafe { ((hc + 0x60) as *mut u8).write(1) };
+    }
+    let lock = base() + NATIVE_LOCK as u64;
+    if call1(LOCK_ENTER, lock).is_none() {
+        return;
+    }
+    // SAFETY: the game's refresh (wheel component, full = 1) under the guard.
+    let done = unsafe { guarded(base() as usize + WHEEL_RESETUP, wc as usize, 1) }.is_ok();
+    let _ = call1(LOCK_LEAVE, lock);
+    tracing::info!(done, "horizon handling: wheels set up again");
+}
+
+/// From the idle look, with the player in `v`: applies what is asked when it or the car changed (ten
+/// times a second at most), and sets the wheels up again once the edits have settled.
+pub(super) fn tick(v: Entity) {
+    // The wheel re-setup queued after a change: it is the costly call (the game rebuilds the wheels, the
+    // axles and the render state), so it waits for the edits to stop rather than running at every step of a
+    // held slider.
+    let due = {
+        let mut car = CAR.lock().unwrap_or_else(|e| e.into_inner());
+        match car.as_mut() {
+            Some(c) if c.vehicle == v => c.resetup_at.filter(|&at| Instant::now() >= at).map(|_| {
+                c.resetup_at = None;
+                c.ptr
+            }),
+            _ => None,
+        }
+    };
+    if let Some(ptr) = due.filter(|&p| p != 0) {
+        resetup(ptr);
+        // What the components hold once the game has set the wheels up again: were the game to re-copy the
+        // handling from the model's own data here, the edits would be gone and the car would not change.
+        let car = CAR.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = car.as_ref() {
+            let axle = c.comps.suspension.and_then(|s| rd::<u64>(s + 0x08));
+            let wheels = c.comps.wheels;
+            tracing::info!(
+                spring = axle.and_then(|a| rd::<f32>(a + 0xb4)).unwrap_or(-1.0),
+                roll = axle.and_then(|a| rd::<f32>(a + 0xb8)).unwrap_or(-1.0),
+                bias = wheels.and_then(|w| rd::<f32>(w + 0x60)).unwrap_or(-1.0),
+                "horizon handling: after set-up"
+            );
+        }
+    }
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let (want, _) = *WANT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut car = CAR.lock().unwrap_or_else(|e| e.into_inner());
+    if car.as_ref().is_none_or(|c| c.vehicle != v) {
+        let Some(ptr) = vehicle_ptr(v) else { return };
+        let (c, slot_list) = comps(ptr);
+        let Some(own) = read_own(&c) else {
+            tracing::info!(vehicle = format!("{ptr:#x}"), chassis = c.chassis.is_some(), wheels = c.wheels.is_some(), suspension = c.suspension.is_some(), downforce = c.downforce.is_some(), "horizon handling: components not all found; off for this car");
+            *car = Some(Car { vehicle: v, ptr: 0, own: Own::default(), comps: c, slots: slot_list, owned: Vec::new(), applied: Some(want), resetup_at: None });
+            *STOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return;
+        };
+        tracing::info!(vehicle = format!("{ptr:#x}"), mass = own.mass, steer = own.steer, drive_bias = own.drive_bias, awd = ?own.awd, drive_grip = ?own.drive_grip, brake = own.brake, brake_bias = own.brake_bias, tyres = own.tyres.len(), axles = own.axles.len(), "horizon handling: the car's own values");
+        *STOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Stock {
+            steer_deg: own.steer.to_degrees(),
+            brake_bias: own.brake_bias,
+            drive_bias: own.drive_bias,
+            mass_kg: own.mass,
+            front_drive: [own.awd[2], own.awd[3], own.awd[4], own.awd[5]],
+            drive_grip: own.drive_grip,
+            ..Stock::default()
+        });
+        *car = Some(Car { vehicle: v, ptr, own, comps: c, slots: slot_list, owned: Vec::new(), applied: None, resetup_at: None });
+    }
+    let Some(car) = car.as_mut().filter(|c| c.ptr != 0) else { return };
+    probe_gearbox(car.ptr);
+    learn_gearbox(car);
+    if car.applied == Some(want) {
+        return;
+    }
+    // Stock asked of a car never edited: nothing to do.
+    if car.applied.is_none() && want == STOCK {
+        car.applied = Some(want);
+        return;
+    }
+    // The components are made the car's own once (a clone each), then every step of a slider writes straight
+    // into them: no game call and no table look-up after the first edit.
+    for i in 0..car.slots.len() {
+        let (at, comp) = car.slots[i];
+        let Some(rva) = kind(comp) else { continue };
+        let Some(owned) = make_own(at, comp, &mut car.owned) else {
+            tracing::warn!(component = format!("{comp:#x}"), "horizon handling: could not make a component the car's own; not edited");
+            car.applied = Some(want);
+            return;
+        };
+        // The slot now points at the car's own copy: the cached table has to follow it, or the next step
+        // would see the stock component again and clone another copy (which the physics never reads).
+        car.slots[i].1 = owned;
+        match rva {
+            VT_CHASSIS => car.comps.chassis = Some(owned),
+            VT_WHEELS => car.comps.wheels = Some(owned),
+            VT_SUSPENSION => car.comps.suspension = Some(owned),
+            VT_DOWNFORCE => car.comps.downforce = Some(owned),
+            _ => {}
+        }
+    }
+    write(&car.comps, &car.own, &want);
+    write_gearbox(&car.own, &want);
+    if let Some(w) = car.comps.wheels {
+        // Read back what was just written: if the numbers are here but the car does not change, the game is
+        // reading another copy; if they are not, the write itself was refused.
+        tracing::info!(
+            bias = rd::<f32>(w + 0x60).unwrap_or(-1.0),
+            front_axle = rd::<f32>(w + 0x114).unwrap_or(-1.0),
+            "horizon handling: written back"
+        );
+    }
+    // Only the tyres and the suspension are cached by the wheels and axles: a change to anything else (the
+    // chassis, the gearbox, the downforce) is read live and costs no frame at all.
+    let wheels = car.applied.is_none_or(|was| needs_resetup(was, want));
+    if wheels {
+        car.resetup_at = Some(Instant::now() + RESETUP_AFTER);
+    }
+    car.applied = Some(want);
+    tracing::info!(wheels, "horizon handling: values written");
+}
+
+/// Whether the wheels must be set up again for `b`, given `a` were applied: they cache the tyre and the
+/// suspension values they were set up from (`~/modref/handling-re/live/LIVE.md`).
+/// Whether the wheels and axles have to be set up again after an edit. The game caches the handling values
+/// they were set up from (tyres, suspension) and, it turns out, the drive shares too (a power split alone
+/// changed nothing until the wheels were set up again), so everything but the gearbox asks for it; the
+/// gearbox reads its own tables and is left alone.
+fn needs_resetup(a: Handling, b: Handling) -> bool {
+    let no_gears = |mut h: Handling| {
+        h.ratios = [1.0; 8];
+        h.shift_rpm = [0.0; 8];
+        h.final_drive = 1.0;
+        h
+    };
+    no_gears(a) != no_gears(b)
+}
