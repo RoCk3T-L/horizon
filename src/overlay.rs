@@ -22,11 +22,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::{
     DXGI_CREATE_FACTORY_FLAGS, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FULLSCREEN_DESC, CreateDXGIFactory2,
     IDXGIFactory4, IDXGISwapChain3,
 };
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
@@ -38,10 +40,12 @@ const SWAP_PRESENT: usize = 8;
 const SWAP_PRESENT1: usize = 22;
 /// (allocator, list) pairs the draw rotates through; one is free again once its frame's fence completes.
 const SLOTS: usize = 4;
-/// Pairs may grow to this many when the GPU is behind (then, and only then, one wait is made).
-const SLOTS_MOST: usize = 48;
-/// Back buffers a swap chain keeps (their render target views are made once each).
-const BUFFERS: usize = 4;
+/// Pairs may grow to this many when the GPU is behind (then, and only then, this present goes without a
+/// draw). The interface keeps one ring list per pair, so the two counts are the same one.
+const SLOTS_MOST: usize = crate::fui::TURNS;
+/// Back buffers a swap chain keeps (their render target views are made once each): DXGI's most, so every
+/// index a swap chain answers has a slot of its own.
+const BUFFERS: usize = 16;
 
 static ORIG_CREATE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PRESENT: AtomicUsize = AtomicUsize::new(0);
@@ -94,7 +98,7 @@ pub fn install() -> Result<(), String> {
             CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| format!("no DXGI factory: {e}"))?;
         let raw = factory.as_raw();
         let vtable = *(raw as *const *const usize);
-        let old = patch_slot(vtable, FACTORY_CREATE_SWAP_CHAIN, create_swap_chain as usize);
+        let old = patch_slot(vtable, FACTORY_CREATE_SWAP_CHAIN, create_swap_chain as *const () as usize);
         ORIG_CREATE.store(old, Ordering::Release);
         crate::say!(
             "overlay: DXGI factory's CreateSwapChainForHwnd hooked (was {old:#x}); drawing {}",
@@ -174,12 +178,13 @@ unsafe fn hook_swap_chain(swap: *mut c_void) {
     // SAFETY: the caller passes a live COM object.
     unsafe {
         let vtable = *(swap as *const *const usize);
-        let old = patch_slot(vtable, SWAP_PRESENT, present as usize);
-        if old != present as usize {
+        let (hook, hook1) = (present as *const () as usize, present1 as *const () as usize);
+        let old = patch_slot(vtable, SWAP_PRESENT, hook);
+        if old != hook {
             ORIG_PRESENT.store(old, Ordering::Release);
         }
-        let old1 = patch_slot(vtable, SWAP_PRESENT1, present1 as usize);
-        if old1 != present1 as usize {
+        let old1 = patch_slot(vtable, SWAP_PRESENT1, hook1);
+        if old1 != hook1 {
             ORIG_PRESENT1.store(old1, Ordering::Release);
         }
         crate::say!("overlay: swap chain's Present hooked (was {old:#x})");
@@ -279,13 +284,19 @@ fn beat() {
         let pump_worst = PUMP_WORST.swap(0, Ordering::Relaxed);
         let skips = SKIPS.swap(0, Ordering::Relaxed);
         let gap = WORST_GAP.swap(0, Ordering::Relaxed);
+        let (looks, look_us, look_worst) = crate::vehmenu::take_look_cost();
+        let (tune_us, tune_worst) = crate::input::take_tune_cost();
         crate::say!(
-            "beat: {} presents, worst gap {gap} ms | drawn {count}, our work {:.2} ms mean / {:.2} ms worst, input {:.3} ms mean / {:.2} ms worst, {skips} skipped",
+            "beat: {} presents, worst gap {gap} ms | drawn {count}, our work {:.2} ms mean / {:.2} ms worst, input {:.3} ms mean / {:.2} ms worst, {skips} skipped | menu {looks} looks {:.2} ms mean / {:.2} ms worst, tunes {:.2} ms mean / {:.2} ms worst",
             presents - seen,
             work as f64 / count.max(1) as f64 / 1000.0,
             work_worst as f64 / 1000.0,
             pump as f64 / (presents - seen).max(1) as f64 / 1000.0,
-            pump_worst as f64 / 1000.0
+            pump_worst as f64 / 1000.0,
+            look_us as f64 / looks.max(1) as f64 / 1000.0,
+            look_worst as f64 / 1000.0,
+            tune_us as f64 / (presents - seen).max(1) as f64 / 1000.0,
+            tune_worst as f64 / 1000.0
         );
         seen = presents;
     }
@@ -304,6 +315,26 @@ struct Overlay {
     views: [usize; BUFFERS],
     fence: ID3D12Fence,
     value: u64,
+}
+
+/// A swap chain that was presented through and is now gone (or replaced) may still have our lists in
+/// flight: a pair may not be freed under the GPU. This waits once, at that moment, and never in a frame.
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        let value = self.value;
+        if value == 0 || unsafe { self.fence.GetCompletedValue() } >= value {
+            return;
+        }
+        // SAFETY: an event of our own, a bounded wait (two seconds is a stalled GPU, not a frame) and the
+        // event's own handle.
+        unsafe {
+            let Ok(event) = CreateEventW(None, false.into(), false.into(), None) else { return };
+            if self.fence.SetEventOnCompletion(value, event).is_ok() {
+                let _ = WaitForSingleObject(event, 2000);
+            }
+            let _ = CloseHandle(event);
+        }
+    }
 }
 
 impl Overlay {
@@ -359,19 +390,20 @@ impl Overlay {
         }
     }
 
-    /// The first pair whose frame's fence has completed, else a new one (the GPU is behind). When even
-    /// the grown pool is busy, this present goes without a draw: nothing here ever waits for the GPU,
-    /// since a wait on this thread stalls the game's own frame.
-    fn pair(&mut self) -> Option<&mut Pair> {
+    /// The first pair whose frame's fence has completed (with its index, its ring turn), else a new one (the
+    /// GPU is behind). When even the grown pool is busy, this present goes without a draw: nothing here ever
+    /// waits for the GPU, since a wait on this thread stalls the game's own frame.
+    fn pair(&mut self) -> Option<(usize, &mut Pair)> {
         let done = unsafe { self.fence.GetCompletedValue() };
         if let Some(at) = self.pairs.iter().position(|p| p.value.is_none_or(|v| done >= v)) {
-            return self.pairs.get_mut(at);
+            return Some((at, self.pairs.get_mut(at)?));
         }
         if self.pairs.len() < SLOTS_MOST {
             let mut made = pair(&self.device).ok()?;
             made.value = None;
             self.pairs.push(made);
-            return self.pairs.last_mut();
+            let at = self.pairs.len() - 1;
+            return Some((at, self.pairs.last_mut()?));
         }
         None
     }
@@ -399,7 +431,7 @@ impl Overlay {
         let fence = self.fence.clone();
         let device = self.device.clone();
         let next = self.value + 1;
-        let Some(pair) = self.pair() else {
+        let Some((turn, pair)) = self.pair() else {
             SKIPS.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         };
@@ -415,7 +447,7 @@ impl Overlay {
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
             )]);
         }
-        crate::fui::record(&device, &pair.list, rtv, size, desc.Format);
+        crate::fui::record(&device, &pair.list, rtv, size, desc.Format, turn);
         // SAFETY: as the first barrier: back to what the present expects.
         unsafe {
             pair.list.ResourceBarrier(&[transition(

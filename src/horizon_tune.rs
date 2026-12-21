@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::bench_route as game;
 use crate::bench_route::handling::{self, Handling};
@@ -35,7 +36,7 @@ pub struct Setup {
     pub h: Handling,
     /// Stance: the game's part picked per kind (`stance::KINDS`), none stock.
     pub stance: [Option<u32>; 7],
-    /// Free stance (camber, track, tyre width and size).
+    /// Free stance (camber, track, tyre width).
     pub wheels: Wheels,
     /// dB added to the car's sounds.
     pub volume: f32,
@@ -58,9 +59,19 @@ struct State {
     saved: BTreeMap<u64, Setup>,
     autoload: bool,
     autosave: bool,
+    /// A change not yet written, and when it was made: a held slider changes the tune many times a
+    /// second, and a file write at every step would put disk work in the menu's own path.
+    dirty: bool,
+    dirty_at: Option<Instant>,
 }
 
+/// How long the edits are left to settle before the tunes go to disk.
+const SAVE_AFTER: Duration = Duration::from_millis(350);
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// The stock horsepower once it settled (bits; 0: not yet), published so the menu can read it without
+/// taking the look's locks.
+static KEPT_HP: AtomicU32 = AtomicU32::new(0);
 
 fn path() -> Option<std::path::PathBuf> {
     if let Some(dir) = std::env::var_os("LARP_DATA_DIR").filter(|d| !d.is_empty()) {
@@ -71,7 +82,7 @@ fn path() -> Option<std::path::PathBuf> {
 }
 
 fn load() -> State {
-    let mut st = State { setup: STOCK, car: None, pushed: None, saved: BTreeMap::new(), autoload: true, autosave: true };
+    let mut st = State { setup: STOCK, car: None, pushed: None, saved: BTreeMap::new(), autoload: true, autosave: true, dirty: false, dirty_at: None };
     let Some(text) = path().and_then(|p| std::fs::read_to_string(p).ok()) else { return st };
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         if line.starts_with("autoload=") || line.starts_with("autosave=") {
@@ -103,13 +114,7 @@ fn load() -> State {
                             "brake" => h.brake = opt(v).unwrap_or(1.0),
                             "handbrake" => h.handbrake = opt(v).unwrap_or(1.0),
                             "damping" => h.damping = opt(v).unwrap_or(1.0),
-                            // An older save: an axle each, bump and rebound apart.
-                            "bmpf" | "bmpr" | "rbnf" | "rbnr" | "dampf" | "dampr" => {
-                                h.damping = opt(v).unwrap_or(1.0)
-                            }
                             "antiroll" => h.antiroll = opt(v).unwrap_or(1.0),
-                            // An older save: an axle each.
-                            "arollf" | "arollr" => h.antiroll = opt(v).unwrap_or(1.0),
                             "mass" => h.mass = opt(v).unwrap_or(1.0),
                             "drag" => h.drag = opt(v).unwrap_or(1.0),
                             "dff" => h.downforce_front = opt(v).unwrap_or(1.0),
@@ -131,7 +136,6 @@ fn load() -> State {
                             "gripr" => h.grip_rear = opt(v).unwrap_or(1.0),
                             // An older save: the whole box's ratio scaling, which the final drive now is.
                             "gear" | "final" => h.final_drive = opt(v).unwrap_or(1.0),
-                            "com" | "comup" => {}
                             "brakebias" => h.brake_bias = opt(v),
                             "drivebias" => h.drive_bias = opt(v),
                             "fdc" => h.front_drive[0] = opt(v),
@@ -159,7 +163,6 @@ fn load() -> State {
                                 setup.wheels.width_front = x;
                                 setup.wheels.width_rear = x;
                             }
-                            "tys" => setup.wheels.tyre = opt(v).unwrap_or(1.0),
                             "vol" => setup.volume = opt(v).unwrap_or(0.0),
                             "cam" => setup.cam = v.parse().unwrap_or(0).min(5),
                             "engine" => setup.engine = u32::from_str_radix(v.trim_start_matches("0x"), 16).ok(),
@@ -234,8 +237,8 @@ fn write(st: &State) {
         }
         let wh = &s.wheels;
         extra += &format!(
-            " camf={:.1} camr={:.1} trkf={:.3} trkr={:.3} tywf={:.2} tywr={:.2} tys={:.2} vol={:.0}",
-            wh.camber_front, wh.camber_rear, wh.track_front, wh.track_rear, wh.width_front, wh.width_rear, wh.tyre, s.volume
+            " camf={:.1} camr={:.1} trkf={:.3} trkr={:.3} tywf={:.2} tywr={:.2} vol={:.0}",
+            wh.camber_front, wh.camber_rear, wh.track_front, wh.track_rear, wh.width_front, wh.width_rear, s.volume
         );
         if s.cam > 0 {
             extra += &format!(" cam={}", s.cam);
@@ -263,6 +266,22 @@ fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
     f(guard.get_or_insert_with(load))
 }
 
+/// Writes the tunes now, and clears what was waiting.
+fn save_now(st: &mut State) {
+    write(st);
+    st.dirty = false;
+    st.dirty_at = None;
+}
+
+/// Writes the tunes now if a change is waiting (the menu closed, say).
+pub fn save_pending() {
+    with(|st| {
+        if st.dirty {
+            save_now(st);
+        }
+    });
+}
+
 /// The car's name: its model key (the menu lists no makes or models).
 pub fn car_name(model: u64) -> String {
     format!("Car {:08x}", model >> 32)
@@ -286,6 +305,7 @@ pub fn stock_hp() -> Option<f32> {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         if car.is_some() && car != seen.car {
             *seen = Seen { car, kept: None, last: 0.0, same: 0 };
+            KEPT_HP.store(0, Ordering::Relaxed);
         }
         if seen.kept.is_none()
             && let Some(r) = crate::manual_gearbox::power().map(|p| p.0).filter(|h| h.is_finite() && *h > 1.0)
@@ -294,6 +314,7 @@ pub fn stock_hp() -> Option<f32> {
                 seen.same += 1;
                 if seen.same >= 10 {
                     seen.kept = Some(r);
+                    KEPT_HP.store(r.to_bits(), Ordering::Relaxed);
                     tracing::info!(hp = r, "horizon: stock horsepower kept for this car");
                 }
             } else {
@@ -309,9 +330,18 @@ pub fn stock_hp() -> Option<f32> {
     }
 }
 
+/// The stock horsepower as last kept, with no lock and no game call: what the menu and the steps read (the
+/// look runs on the present thread, every key repeat, and must not wait on the game's own tick).
+pub fn kept_hp() -> Option<f32> {
+    match KEPT_HP.load(Ordering::Relaxed) {
+        0 => None,
+        bits => Some(f32::from_bits(bits)),
+    }
+}
+
 /// The multiplier a setup asks of the game.
 fn multiplier(s: &Setup) -> f32 {
-    match (s.hp, stock_hp()) {
+    match (s.hp, kept_hp()) {
         (Some(hp), Some(stock)) => (hp / stock).clamp(0.1, 100.0),
         _ => s.mult,
     }
@@ -336,7 +366,7 @@ fn push(st: &mut State) {
         crate::bench_route::stance::set_all(parts);
     }
     if fresh || s.wheels != was.wheels {
-        crate::bench_route::wheels::set(crate::bench_route::wheels::Stance { tyre: 1.0, ..s.wheels });
+        crate::bench_route::wheels::set(s.wheels);
     }
     if fresh || s.volume != was.volume {
         crate::bench_route::carvol::set(s.volume);
@@ -356,6 +386,10 @@ pub fn tick() {
     let _ = stock_hp();
     let car = game::vehicle_model();
     with(|st| {
+        // The tunes go to disk once the edits have settled.
+        if st.dirty && st.dirty_at.is_some_and(|at| at.elapsed() >= SAVE_AFTER) {
+            save_now(st);
+        }
         if car.is_none() || car == st.car {
             // The stock reading may come after the car did: the multiplier follows it.
             if car.is_some() && st.setup.hp.is_some() {
@@ -387,7 +421,8 @@ pub fn set_language(l: crate::lang::Lang) {
     // Reads the file first (its saved language included), so the pick made here wins.
     with(|st| {
         crate::lang::set(l);
-        write(st);
+        st.dirty = true;
+        st.dirty_at = Some(Instant::now());
     });
 }
 
@@ -400,14 +435,15 @@ pub fn change(f: impl FnOnce(&mut Setup)) {
             && let Some(c) = st.car
         {
             st.saved.insert(c, st.setup);
-            write(st);
+            st.dirty = true;
+            st.dirty_at = Some(Instant::now());
         }
     });
 }
 
 /// Engine power one step up or down (hp from the stock reading, or a multiplier without one).
 pub fn step_power(up: bool) {
-    let stock = stock_hp();
+    let stock = kept_hp();
     change(|s| match stock {
         Some(stock) => {
             let now = s.hp.unwrap_or(stock);
@@ -435,6 +471,12 @@ pub fn step_top(up: bool) {
 pub fn reset() {
     with(|st| {
         st.setup = STOCK;
+        // A car put back to stock has no saved tune left to auto-load.
+        if let Some(c) = st.car {
+            st.saved.remove(&c);
+        }
+        st.dirty = true;
+        st.dirty_at = Some(Instant::now());
         push(st);
     });
 }
@@ -442,7 +484,7 @@ pub fn reset() {
 /// The engine power row's text: "STOCK 412 > 600 HP" and the like.
 pub fn power_text(s: &Setup) -> String {
     let t = lang::t();
-    match (stock_hp(), s.hp) {
+    match (kept_hp(), s.hp) {
         (Some(stock), Some(hp)) => fill(t.power_change, &[&format!("{stock:.0}"), &format!("{hp:.0}")]),
         (Some(stock), None) => fill(t.power, &[&format!("{stock:.0}")]),
         (None, Some(hp)) => fill(t.power, &[&format!("{hp:.0}")]),
@@ -453,32 +495,11 @@ pub fn power_text(s: &Setup) -> String {
 
 /// The engine power row's bar: how far toward the most.
 pub fn power_share(s: &Setup) -> f32 {
-    match (s.hp, stock_hp()) {
+    match (s.hp, kept_hp()) {
         (Some(hp), _) => hp / HP_MOST,
         (None, Some(stock)) => stock / HP_MOST,
         _ => (s.mult - 0.25) / (MULT_MOST - 0.25),
     }
-}
-
-/// A short line for a saved tune.
-pub fn describe(s: &Setup) -> String {
-    let t = lang::t();
-    let mut parts = Vec::new();
-    match s.hp {
-        Some(hp) => parts.push(fill(t.power, &[&format!("{hp:.0}")])),
-        None if (s.mult - 1.0).abs() > 1e-3 => parts.push(format!("x{:.2}", s.mult)),
-        None => {}
-    }
-    if s.top_add > 0 {
-        parts.push(fill(t.top_add, &[&s.top_add.to_string()]));
-    }
-    if s.h != handling::STOCK {
-        parts.push(t.describe_handling.to_owned());
-    }
-    if s.stance != [None; 7] || s.wheels != crate::bench_route::wheels::STOCK {
-        parts.push(t.describe_stance.to_owned());
-    }
-    if parts.is_empty() { t.stock.to_owned() } else { parts.join("  ") }
 }
 
 /// A handling row (experimental).
@@ -801,13 +822,22 @@ pub fn wheels_text(row: WRow, s: &Setup) -> (String, bool, f32) {
         (if c.abs() < 0.05 { t.stock.to_owned() } else { fill(t.height, &[&format!("{c:+.1}")]) }, c.abs() >= 0.05, (v + 0.10) / 0.35)
     };
     let x = |v: f32, lo: f32, hi: f32| (if (v - 1.0).abs() < 1e-3 { t.stock.to_owned() } else { format!("x{v:.2}") }, (v - 1.0).abs() >= 1e-3, (v - lo) / (hi - lo));
+    // Tyre width reads in millimetres once the car's own is known: "275 MM" or "275 > 289 MM".
+    let width = |mult: f32, front: bool| {
+        let mm = |w: f32| if w < 10.0 { w * 1000.0 } else { w };
+        match crate::bench_route::wheels::own_width(front) {
+            Some(stock) if (mult - 1.0).abs() < 1e-3 => (format!("{:.0} MM", mm(stock)), false, (mult - 0.5) / 2.0),
+            Some(stock) => (format!("{:.0} > {:.0} MM", mm(stock), mm(stock * mult)), true, (mult - 0.5) / 2.0),
+            None => x(mult, 0.5, 2.5),
+        }
+    };
     match row {
         WRow::CamberFront => deg(w.camber_front),
         WRow::CamberRear => deg(w.camber_rear),
         WRow::TrackFront => cm(w.track_front),
         WRow::TrackRear => cm(w.track_rear),
-        WRow::WidthFront => x(w.width_front, 0.5, 2.5),
-        WRow::WidthRear => x(w.width_rear, 0.5, 2.5),
+        WRow::WidthFront => width(w.width_front, true),
+        WRow::WidthRear => width(w.width_rear, false),
     }
 }
 

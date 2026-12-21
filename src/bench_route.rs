@@ -16,7 +16,7 @@
 //! call goes through a guard with an exception handler of its own: a fault in
 //! the game's code stops the menu's work with a log line.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -565,6 +565,9 @@ static GIVEN: Mutex<Option<(Entity, Tune)>> = Mutex::new(None);
 /// speed (m/s, read before any tune) with the vehicle it is for.
 static TUNED: Mutex<Option<(Entity, u64)>> = Mutex::new(None);
 static BASE_TOP: Mutex<Option<(Entity, f32)>> = Mutex::new(None);
+/// The player's vehicle's own top speed (bits; 0: none), published for the menu's look, which runs on the
+/// present thread every key repeat and must not wait on this table.
+static BASE_TOP_BITS: AtomicU32 = AtomicU32::new(0);
 /// The player's vehicle's model key (`GET_ENTITY_MODEL`), read with its top speed.
 static MODEL: AtomicU64 = AtomicU64::new(0);
 
@@ -580,16 +583,19 @@ pub fn set_tune(t: Tune) {
 /// The player's vehicle's model key, while it sits in one (as the vehicle menu's list keys models).
 pub fn vehicle_model() -> Option<u64> {
     vehicle_speed()?;
-    BASE_TOP.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?;
+    if BASE_TOP_BITS.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
     Some(MODEL.load(Ordering::Relaxed)).filter(|&m| m != 0)
 }
 
 /// The player's vehicle's own top speed (m/s, as the game estimates it before any tune), while it sits in one.
 pub fn vehicle_top_speed() -> Option<f32> {
-    if vehicle_speed().is_none() {
-        return None;
+    vehicle_speed()?;
+    match BASE_TOP_BITS.load(Ordering::Relaxed) {
+        0 => None,
+        bits => Some(f32::from_bits(bits)),
     }
-    BASE_TOP.lock().unwrap_or_else(|e| e.into_inner()).map(|b| b.1)
 }
 
 /// The tune onto `v` if it changed or `v` is new; its own top speed read first, before anything is applied.
@@ -603,10 +609,12 @@ fn apply_tune(v: Entity) {
                 Ok(top) if top.is_finite() && top > 0.0 => {
                     tracing::info!(model = format!("{model:#018x}"), top_speed_mps = top, "vehicle menu: the player's vehicle");
                     *base = Some((v, top));
+                    BASE_TOP_BITS.store(top.to_bits(), Ordering::Relaxed);
                     MODEL.store(model, Ordering::Relaxed);
                 }
                 _ => {
                     *base = None;
+                    BASE_TOP_BITS.store(0, Ordering::Relaxed);
                     return;
                 }
             }

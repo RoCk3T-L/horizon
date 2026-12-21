@@ -6,12 +6,14 @@
 //! Coordinates are in units of a 1080-line picture (scaled to the output's height), from an anchor point
 //! given as a share of the output's width and height.
 
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::Interface;
 
 mod metrics {
     include!("fui/metrics.rs");
@@ -24,9 +26,9 @@ const ATLAS: &[u8] = include_bytes!("fui/atlas.r8");
 const CONSTANTS: u32 = 8;
 /// An item's bytes in the list the shader reads (20 floats).
 const ITEM: u64 = 80;
-/// The lists: one a frame, this many in turn (more than the frames the GPU can be behind), each this many
-/// items at most.
-const RING: u64 = 8;
+/// The lists: one a (allocator, list) pair of the overlay's, each this many items at most. A pair is handed
+/// a frame again only once its fence has completed, so a list is never written while the GPU may read it.
+pub(crate) const TURNS: usize = 16;
 const MOST: u64 = 4096;
 
 /// A typeface.
@@ -169,22 +171,32 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| {
-        if VS.is_empty() || PS.is_empty() {
-            tracing::warn!("interface: its shaders were not compiled (no dxc at build); not drawn");
-            return None;
-        }
+/// The pass for `device`, made on first use. It belongs to the device that made it (root signature, pipeline
+/// states and resources are the device's own), so a device the layer makes anew gets a pass of its own
+/// instead of objects of a device that may be gone.
+fn pass(device: &ID3D12Device) -> Option<Arc<Pass>> {
+    static PASS: Mutex<Option<(usize, Option<Arc<Pass>>)>> = Mutex::new(None);
+    let at = device.as_raw() as usize;
+    let mut slot = PASS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((made_for, pass)) = slot.as_ref()
+        && *made_for == at
+    {
+        return pass.clone();
+    }
+    let made = if VS.is_empty() || PS.is_empty() {
+        tracing::warn!("interface: its shaders were not compiled (no dxc at build); not drawn");
+        None
+    } else {
         match Pass::new(device) {
-            Ok(p) => Some(p),
+            Ok(p) => Some(Arc::new(p)),
             Err(e) => {
                 tracing::error!(error = %e, "interface: could not be made; not drawn");
                 None
             }
         }
-    })
-    .as_ref()
+    };
+    *slot = Some((at, made.clone()));
+    made
 }
 
 fn upload(device: &ID3D12Device, size: u64) -> windows::core::Result<ID3D12Resource> {
@@ -249,7 +261,7 @@ impl Pass {
             atlas.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut at))?;
             std::ptr::copy_nonoverlapping(ATLAS.as_ptr(), at.cast::<u8>(), ATLAS.len());
             atlas.Unmap(0, None);
-            let ring = upload(device, RING * MOST * ITEM)?;
+            let ring = upload(device, TURNS as u64 * MOST * ITEM)?;
             let mut mapped = std::ptr::null_mut();
             ring.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut mapped))?;
             Ok(Pass { root, atlas, ring, mapped: mapped as usize, made: Mutex::default() })
@@ -321,22 +333,37 @@ struct Constants {
 const HDR_WHITE_NITS: f32 = 203.0;
 
 /// Records the interface's draw into `list` over the render target `rtv` (of `size` and `format`, in the
-/// render target state). Sets the list's root signature, pipeline, target, viewport, scissor and topology
-/// and puts none of them back.
+/// render target state). `turn` is the list's own place in the ring (its pair's index). Sets the list's root
+/// signature, pipeline, target, viewport, scissor and topology and puts none of them back.
 pub(crate) fn record(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
     rtv: windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
     size: [u32; 2],
     format: DXGI_FORMAT,
+    turn: usize,
 ) {
     struct Cache {
         versions: [u64; 2],
         size: [u32; 2],
+        /// The layout the items below are, counted up whenever they are laid out again.
+        layout: u64,
+        /// Per turn: the layout its list already holds. A frame that changes nothing writes nothing into
+        /// the ring (the turn's list still holds the same items: its pair last read them with this layout).
+        uploaded: [u64; TURNS],
+        /// The ring the turns above belong to (a pass of a device made anew starts a new one).
+        ring: usize,
         all: Vec<[f32; 20]>,
     }
-    static CACHE: Mutex<Cache> =
-        Mutex::new(Cache { versions: [u64::MAX; 2], size: [0; 2], all: Vec::new() });
+    static CACHE: Mutex<Cache> = Mutex::new(Cache {
+        versions: [u64::MAX; 2],
+        size: [0; 2],
+        layout: 0,
+        uploaded: [u64::MAX; TURNS],
+        ring: 0,
+        all: Vec::new(),
+    });
+    let turn = turn % TURNS;
     // The menu does not change between inputs: lay it out again only when it did (or the target did).
     let versions = [VERSIONS[0].load(Ordering::Acquire), VERSIONS[1].load(Ordering::Acquire)];
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -353,6 +380,7 @@ pub(crate) fn record(
         cache.all.truncate(MOST as usize);
         cache.versions = versions;
         cache.size = size;
+        cache.layout = cache.layout.wrapping_add(1);
     }
     let count = cache.all.len();
     if count == 0 {
@@ -360,12 +388,18 @@ pub(crate) fn record(
     }
     let Some(pass) = pass(device) else { return };
     let Some(pipeline) = pass.pipeline(device, format) else { return };
-    static TURN: AtomicU64 = AtomicU64::new(0);
-    let turn = TURN.fetch_add(1, Ordering::Relaxed) % RING;
-    let offset = turn * MOST * ITEM;
-    // SAFETY: inside the ring's mapping (MOST items a turn); the GPU last read this turn RING frames ago.
-    unsafe {
-        std::ptr::copy_nonoverlapping(cache.all.as_ptr().cast::<u8>(), (pass.mapped as *mut u8).add(offset as usize), count * ITEM as usize);
+    if cache.ring != pass.mapped {
+        cache.uploaded = [u64::MAX; TURNS];
+        cache.ring = pass.mapped;
+    }
+    let offset = turn as u64 * MOST * ITEM;
+    if cache.uploaded[turn] != cache.layout {
+        // SAFETY: inside the ring's mapping (MOST items a turn); the pair this turn belongs to last read
+        // it in a frame whose fence has completed (the overlay hands a pair out only then).
+        unsafe {
+            std::ptr::copy_nonoverlapping(cache.all.as_ptr().cast::<u8>(), (pass.mapped as *mut u8).add(offset as usize), count * ITEM as usize);
+        }
+        cache.uploaded[turn] = cache.layout;
     }
     drop(cache);
     // An HDR10 target holds ST 2084 codes: write through the PQ curve.
@@ -382,8 +416,8 @@ pub(crate) fn record(
     if !SAID.swap(true, Ordering::Relaxed) {
         tracing::info!(items = count, format = format.0, hdr = white.is_some(), "interface: drawn");
     }
-    // SAFETY: an open list; the pass's own objects live as long as the process; the back buffer is a
-    // render target in that state (the caller's).
+    // SAFETY: an open list; the pass's own objects are held here for the call and belong to this device;
+    // the back buffer is a render target in that state (the caller's).
     unsafe {
         let target = rtv;
         list.SetGraphicsRootSignature(&pass.root);

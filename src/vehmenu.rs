@@ -6,6 +6,7 @@
 //! it is open the title gets no pad or keyboard input. The tune reaches the game in its script tick
 //! (`crate::bench_route`). `HORIZON_VEH_MENU=0`: off.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::lang::{self, fill};
@@ -17,6 +18,16 @@ const REPEAT_EVERY: Duration = Duration::from_millis(70);
 /// Rows of the list shown at once; it scrolls past them.
 const VISIBLE: usize = 12;
 
+/// What the menu's look costs to build, for the beat: how many, their total and their worst, in µs.
+static LOOKS: AtomicU64 = AtomicU64::new(0);
+static LOOK_US: AtomicU64 = AtomicU64::new(0);
+static LOOK_WORST: AtomicU64 = AtomicU64::new(0);
+
+/// Takes what the looks cost since the last take: (count, total µs, worst µs).
+pub fn take_look_cost() -> (u64, u64, u64) {
+    (LOOKS.swap(0, Ordering::Relaxed), LOOK_US.swap(0, Ordering::Relaxed), LOOK_WORST.swap(0, Ordering::Relaxed))
+}
+
 /// A row of the top list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
@@ -27,7 +38,6 @@ enum Row {
     Volume,
     EngineSound,
     Cam,
-    Reset,
     Language,
 }
 
@@ -73,7 +83,6 @@ fn rows() -> &'static [(Row, Option<&'static str>)] {
             (Row::Handling(H::Brake), Some("BRAKES")),
             (Row::Handling(H::BrakeBias), None),
             (Row::Handling(H::Handbrake), None),
-            (Row::Reset, Some("RESET")),
             (Row::Handling(H::FinalDrive), Some("GEARING")),
             (Row::Handling(H::Gear(0)), None),
             (Row::Handling(H::Gear(1)), None),
@@ -234,6 +243,8 @@ fn close(m: &mut Menu) {
     m.prompt = None;
     crate::fui::hide(crate::fui::Slot::Menu);
     crate::fui::hide(crate::fui::Slot::Prompt);
+    // The edits of this session go to disk now, not after another poll.
+    crate::horizon_tune::save_pending();
 }
 
 const SOUNDS: &[(&str, u32)] = crate::bench_route::enginesnd::ENGINE_SOUNDS;
@@ -248,7 +259,6 @@ fn section_name(key: &str) -> &'static str {
         "ALIGNMENT" => t.sec_alignment,
         "CHASSIS" => t.sec_chassis,
         "BRAKES" => t.sec_brakes,
-        "RESET" => t.sec_reset,
         "GEARING" => t.sec_gearing,
         _ => t.sec_settings,
     }
@@ -379,10 +389,6 @@ fn act_on(m: &mut Menu, act: u32) {
         return;
     }
     match row {
-        Some(Row::Reset) => {
-            m.note = None;
-            m.prompt = Some(Prompt { question: lang::t().reset_question.to_owned(), yes: false, act: Act::Reset });
-        }
         Some(Row::EngineSound) => {
             m.sounds = true;
             let now = tune::setup().engine;
@@ -408,12 +414,11 @@ enum Right {
     Switch(bool),
 }
 
-fn row_of(i: usize) -> (String, Right) {
+fn row_of(i: usize, setup: &crate::horizon_tune::Setup) -> (String, Right) {
     use crate::horizon_tune as tune;
     let t = lang::t();
-    let setup = tune::setup();
     match rows()[i].0 {
-        Row::Power => (t.row_power.to_owned(), Right::Tune(tune::power_text(&setup), setup.hp.is_some() || (setup.mult - 1.0).abs() > 1e-3, tune::power_share(&setup))),
+        Row::Power => (t.row_power.to_owned(), Right::Tune(tune::power_text(setup), setup.hp.is_some() || (setup.mult - 1.0).abs() > 1e-3, tune::power_share(setup))),
         Row::Top => {
             let text = match crate::bench_route::vehicle_top_speed().map(|v| v * 2.236_936) {
                 Some(b) if setup.top_add > 0 => {
@@ -426,7 +431,7 @@ fn row_of(i: usize) -> (String, Right) {
             (t.row_top.to_owned(), Right::Tune(text, setup.top_add > 0, setup.top_add as f32 / tune::TOP_MOST as f32))
         }
         Row::Cam => {
-            let (text, changed, share) = tune::cam_text(&setup);
+            let (text, changed, share) = tune::cam_text(setup);
             (t.row_cam.to_owned(), Right::Tune(text, changed, share))
         }
         Row::EngineSound => {
@@ -434,35 +439,44 @@ fn row_of(i: usize) -> (String, Right) {
             (t.row_engine_sound.to_owned(), Right::Value(name.to_uppercase()))
         }
         Row::Volume => {
-            let (text, changed, share) = tune::volume_text(&setup);
+            let (text, changed, share) = tune::volume_text(setup);
             (t.row_volume.to_owned(), Right::Tune(text, changed, share))
         }
         Row::Wheels(w) => {
-            let (text, changed, share) = tune::wheels_text(w, &setup);
+            let (text, changed, share) = tune::wheels_text(w, setup);
             (w.label().to_owned(), Right::Tune(text, changed, share))
         }
         Row::Handling(h) => {
-            let (text, changed, share) = tune::handling_text(h, &setup);
+            let (text, changed, share) = tune::handling_text(h, setup);
             (h.label(), Right::Tune(text, changed, share))
         }
-        Row::Reset => (t.row_reset.to_owned(), Right::Value(tune::describe(&setup))),
         Row::Language => (t.row_language.to_owned(), Right::Choice(lang::native_name(lang::lang()).to_owned())),
     }
 }
 
-/// The menu's look: a racing game's garage list (`crate::fui`, `crate::fstyle`).
+/// The menu's look: a racing game's garage list (`crate::fui`, `crate::fstyle`). Timed: it runs on the
+/// present thread for every key repeat, so its cost is the menu's own smoothness.
 fn show(m: &Menu) {
+    let at = std::time::Instant::now();
+    look(m);
+    let took = at.elapsed().as_micros() as u64;
+    LOOKS.fetch_add(1, Ordering::Relaxed);
+    LOOK_US.fetch_add(took, Ordering::Relaxed);
+    LOOK_WORST.fetch_max(took, Ordering::Relaxed);
+}
+
+fn look(m: &Menu) {
     use crate::fstyle::*;
     use crate::fui::{Align, Face, Layer, Slot};
     // Reads the saved tunes first, and with them the language picked last time, before any word.
-    crate::horizon_tune::setup();
+    let setup = crate::horizon_tune::setup();
     let t = lang::t();
     let level = usize::from(m.sounds);
     let n = len(m);
     let at = m.cursor[level].min(n.saturating_sub(1));
     let top = m.top[level];
     let (x0, w) = (110.0f32, 640.0f32);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(360);
     // A dark wash behind it, its right edge slanted.
     out.push(shaded(0.0, 0.0, x0 + w + 110.0, 1080.0, -160.0, [0.0, 0.0, 0.02, 0.55], [0.0, 0.0, 0.02, 0.40]));
     // The heading: where, the title with its pink mark, the count.
@@ -486,21 +500,28 @@ fn show(m: &Menu) {
             .iter()
             .map(|(name, _, _)| crate::fui::measure(Face::Title, tab_font, section_name(name)) + 22.0)
             .collect();
+        // The section keys at the strip's ends, as key chips: PGUP and PGDN change section.
+        let (mark_font, mark_h) = (16.0f32, 24.0f32);
+        let mark_w = |s: &str| crate::fui::measure(Face::Title, mark_font, s) + 14.0;
+        let (left, right) = (mark_w("PGUP") + 10.0, mark_w("PGDN") + 10.0);
+        let span = w - left - right;
         let mut first_tab = m.section;
         let mut used = widths[m.section];
-        while first_tab > 0 && used + widths[first_tab - 1] + tab_gap <= w - 52.0 {
+        while first_tab > 0 && used + widths[first_tab - 1] + tab_gap <= span {
             first_tab -= 1;
             used += widths[first_tab] + tab_gap;
         }
         let mut last_tab = m.section + 1;
-        while last_tab < widths.len() && used + widths[last_tab] + tab_gap <= w - 52.0 {
+        while last_tab < widths.len() && used + widths[last_tab] + tab_gap <= span {
             used += widths[last_tab] + tab_gap;
             last_tab += 1;
         }
-        let mut tx = x0 + 22.0;
-        if first_tab > 0 {
-            out.push(text(x0 + 2.0, 196.0 + 23.0, 20.0, Face::Title, Align::Left, with_alpha(WHITE, 0.5), "<"));
+        for (label, x) in [("PGUP", x0), ("PGDN", x0 + w - mark_w("PGDN"))] {
+            let mw = mark_w(label);
+            out.push(solid(x, 196.0 + (tab_h - mark_h) / 2.0, mw, mark_h, 4.0, with_alpha(WHITE, 0.92)));
+            out.push(text(x + mw / 2.0 + 1.0, 196.0 + tab_h / 2.0 + 6.0, mark_font, Face::Title, Align::Centre, INK, label));
         }
+        let mut tx = x0 + left;
         for (i, (name, _, _)) in sections().iter().enumerate().take(last_tab).skip(first_tab) {
             let label = section_name(name);
             if i == m.section {
@@ -512,9 +533,6 @@ fn show(m: &Menu) {
             }
             tx += widths[i] + tab_gap;
         }
-        if last_tab < widths.len() {
-            out.push(text(x0 + w, 196.0 + 23.0, 20.0, Face::Title, Align::Right, with_alpha(WHITE, 0.5), ">"));
-        }
         list_top = 196.0 + tab_h + 16.0;
     }
     // The rows of the section, with its scroll bar when it is longer than shown.
@@ -524,13 +542,12 @@ fn show(m: &Menu) {
         let i = first + k;
         let selected = k == at;
         let (label, right) = if m.sounds {
-            let now = crate::horizon_tune::setup().engine;
             match k.checked_sub(1) {
-                None => (t.sound_row_stock.to_owned(), Right::Switch(now.is_none())),
-                Some(s) => (SOUNDS[s].0.to_owned(), if now == Some(SOUNDS[s].1) { Right::Switch(true) } else { Right::None }),
+                None => (t.sound_row_stock.to_owned(), Right::Switch(setup.engine.is_none())),
+                Some(s) => (SOUNDS[s].0.to_owned(), if setup.engine == Some(SOUNDS[s].1) { Right::Switch(true) } else { Right::None }),
             }
         } else {
-            row_of(i)
+            row_of(i, &setup)
         };
         if selected {
             out.push(shaded(x0 - 8.0, y - 2.0, w + 16.0, row_h + 4.0, 10.0, PINK, PINK_DEEP));
@@ -543,7 +560,11 @@ fn show(m: &Menu) {
         let rx = x0 + w - 22.0;
         match right {
             Right::None => {}
-            Right::Value(v) => out.push(text(rx, y + 30.0, 21.0, Face::Text, Align::Right, if selected { SOFT } else { DIM }, v)),
+            // A value with an action behind Enter: same size and place as a tune's, grey while unselected.
+            Right::Value(v) => {
+                let colour = if selected { WHITE } else { DIM };
+                out.push(text(rx - 26.0, y + 31.0, 24.0, Face::Title, Align::Right, colour, v));
+            }
             Right::Switch(on) => {
                 let (bx, bw) = (rx - 70.0, 70.0);
                 let fill = match (on, selected) {
@@ -651,7 +672,6 @@ fn show(m: &Menu) {
     let mut keys: Vec<(String, &str)> = vec![
         ("UP / DOWN".to_owned(), t.act_move),
         ("LEFT / RIGHT".to_owned(), if on_tune { t.act_adjust } else { t.act_page }),
-        ("PGUP / PGDN".to_owned(), t.act_section),
     ];
     if !enter.is_empty() {
         keys.push(("ENTER".to_owned(), enter));
