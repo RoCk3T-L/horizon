@@ -32,6 +32,33 @@ Press **F11** in game to open the tuning screen and adjust the car you are drivi
 
 The plugin does not need the host layer itself: the game image, input and overlay are all handled in-process.
 
+## Using it with VODKA
+
+[VODKA](https://github.com/skuza-oss/vodka) is the compatibility layer that runs the Xbox Series build on Windows, and Horizon is built to live in its `mods` folder.
+
+1. Install VODKA and finish its first-run setup in the launcher.
+2. Open **Mods → Folders → Open folder**. This opens the `mods` folder beside `vodka.exe`.
+3. Copy `Horizon.asi` into that folder.
+4. Go back to the launcher, refresh the list and switch Horizon on.
+5. Close the game if it is running — the next launch uses the enabled files.
+6. Start the game, get into a vehicle and press **F11**.
+
+No separate ASI loader is needed: VODKA's native mod loader maps the file. Horizon also runs under any other ASI loader, with or without VODKA.
+
+### Paths and switches under VODKA
+
+| Item | Location / value |
+|---|---|
+| Mods folder | `mods` beside `vodka.exe` (the extra folder named by `LARP_MODS_DIR` is searched first) |
+| Saved tunes | `<LARP_DATA_DIR>\horizon\tunes.txt`; VODKA defaults that to `%LOCALAPPDATA%\larp\data` (or `data` beside `vodka.exe` in a portable install). Without the variable: `%LOCALAPPDATA%\horizon\tunes.txt` |
+| Log | `horizon-asi.log` beside the game executable, else `%LOCALAPPDATA%\horizon\horizon-asi.log` |
+| `LARP_VEH_MENU=0` | Turns the Horizon menu off |
+| `LARP_NO_MODS=1` | VODKA disables all native mods, Horizon included |
+
+### Key conflict
+
+VODKA binds **F11** as well: with performance alerts set to *Always*, F11 hides or shows the alert bar, and while a warning is on screen it dismisses alerts until the game restarts. Set **F10 → Display → Performance alerts** to *Off* if F11 should belong to the tuning menu alone.
+
 ## Controls
 
 | Action | Keyboard | Gamepad | Effect |

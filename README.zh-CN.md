@@ -32,6 +32,33 @@ GTA VI 的载具调校菜单，以独立 ASI 插件形式运行。
 
 插件不需要宿主 layer 本身：游戏映像、输入与叠绘都由自身在进程内完成。
 
+## 配合 VODKA 使用
+
+[VODKA](https://github.com/skuza-oss/vodka) 是在 Windows 上运行 Xbox Series 版本的兼容层，Horizon 就是设计为放进它的 `mods` 目录。
+
+1. 安装 VODKA，在启动器里完成首次设置
+2. 打开 **Mods → Folders → Open folder**，会定位到 `vodka.exe` 同级目录下的 `mods` 文件夹
+3. 把 `Horizon.asi` 复制进去
+4. 回到启动器刷新列表，把 Horizon 打开
+5. 游戏正在运行的话先退出——下次启动才会加载启用的文件
+6. 启动游戏，进入载具后按 **F11**
+
+不需要另装 ASI loader：VODKA 的原生 mod 加载器会映射该文件。Horizon 同样能在其他 ASI loader 下、脱离 VODKA 独立运行。
+
+### VODKA 下的路径与开关
+
+| 项目 | 位置 / 取值 |
+|---|---|
+| mods 目录 | `vodka.exe` 同级的 `mods`；若设置了 `LARP_MODS_DIR`，该额外目录会被优先搜索 |
+| 调校存档 | `<LARP_DATA_DIR>\horizon\tunes.txt`；VODKA 默认 `%LOCALAPPDATA%\larp\data`（便携安装则为 `vodka.exe` 旁的 `data`）。未设置该变量时回退到 `%LOCALAPPDATA%\horizon\tunes.txt` |
+| 日志 | 游戏可执行文件旁的 `horizon-asi.log`，不可写时退到 `%LOCALAPPDATA%\horizon\horizon-asi.log` |
+| `LARP_VEH_MENU=0` | 关闭 Horizon 菜单 |
+| `LARP_NO_MODS=1` | VODKA 停用全部原生 mod，Horizon 也会一起停用 |
+
+### 按键冲突
+
+VODKA 也占用了 **F11**：当性能提示设为 *Always* 时，F11 会显示/隐藏提示条；有警告出现时按 F11 会把它关掉直到重启游戏。如果希望 F11 只归调校菜单使用，把 **F10 → Display → Performance alerts** 设为 *Off*。
+
 ## 操作
 
 | 动作 | 键盘 | 手柄 | 作用 |
