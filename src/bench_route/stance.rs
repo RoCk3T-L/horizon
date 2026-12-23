@@ -14,119 +14,53 @@ const ADD_ITEM: usize = 0x4ab_e000;
 const REMOVE_ITEM: usize = 0x4aa_5360;
 const HEAP_FREE: usize = 0x4d9_c130;
 
-pub const WHEEL_WIDTH: usize = 5;
-pub const SUSPENSION: usize = 6;
+pub const WHEEL_WIDTH_FRONT: usize = 5;
+pub const WHEEL_WIDTH_REAR: usize = 6;
+pub const SUSPENSION: usize = 7;
 
 /// The kinds shown, with the game's category hashes (one or more: a car has some of them).
-pub const KINDS: [(&str, &[u32]); 7] = [
+pub const KINDS: [(&str, &[u32]); 8] = [
     ("Front camber", &[0xf75a_745a, 0x2210_2152]),
     ("Rear camber", &[0x96c9_2330]),
     ("Front wheel spacing", &[0x4533_1854, 0x2709_d15c]),
     ("Rear wheel spacing", &[0x7c20_a488]),
     ("Rim offset", &[0x6132_676b, 0x53c7_22e4, 0x3db9_8196]),
-    ("Wheel width", &[0xaff3_4718, 0x5b3d_6626, 0x3e67_c803]),
+    // A car without the per-axle width slot falls back to the all-wheels one.
+    ("Wheel width (front)", &[0x5b3d_6626, 0xaff3_4718]),
+    ("Wheel width (rear)", &[0x3e67_c803, 0xaff3_4718]),
     ("Suspension", &[0xe6de_018f, 0x5dab_d1fe, 0xd2ba_6a19]),
 ];
 
-/// What the game's tyre width items measured on the car, in metres, the narrowest first.
-const WIDTH_SIZES: [(u32, f32); 16] = [
-    (0x235d_0ae3, 0.09),
-    (0x32a1_a998, 0.12),
-    (0x2470_0d35, 0.15),
-    (0x4e27_60a3, 0.18),
-    (0xfbbd_bbd1, 0.21),
-    (0xed3e_1ed2, 0.24),
-    (0x8436_fb70, 0.30),
-    (0x51f9_96f6, 0.33),
-    (0x088a_841d, 0.36),
-    (0x2646_bf95, 0.39),
-    (0x2d5d_4dc2, 0.42),
-    (0x3b22_e94d, 0.45),
-    (0xd1c3_168b, 0.48),
-    (0xdf49_b198, 0.51),
-    (0xf66b_dfdc, 0.54),
-    (0x3e52_6e60, 0.57),
+/// What the game's wheel width slots offered, in slot order (metres): the 16 measured positions.
+const WIDTH_SLOT_SIZES: [f32; 16] = [
+    0.30, 0.33, 0.36, 0.24, 0.21, 0.18, 0.39, 0.42, 0.45, 0.48, 0.51, 0.54, 0.57, 0.15, 0.12, 0.09,
 ];
 
-/// What the game's suspension items measured on the car, in metres, the lowest first.
-const HEIGHT_SIZES: [(u32, f32); 60] = [
-    (0x3606_1667, -0.30),
-    (0x1030_49d4, -0.29),
-    (0x01e6_ad41, -0.28),
-    (0xc725_b7bc, -0.27),
-    (0x204d_6a0e, -0.26),
-    (0xe85b_7a27, -0.25),
-    (0xda9c_deaa, -0.24),
-    (0x7c2c_21ca, -0.23),
-    (0x6d6a_8447, -0.22),
-    (0x355b_942e, -0.21),
-    (0x8fb5_48dc, -0.20),
-    (0x4c77_3c35, -0.19),
-    (0x3ab9_98ba, -0.18),
-    (0x28eb_751e, -0.17),
-    (0x1732_d1ad, -0.16),
-    (0x8602_af4b, -0.15),
-    (0x73b7_0ab4, -0.14),
-    (0x6a7e_7843, -0.13),
-    (0x502a_439b, -0.12),
-    (0x5d36_de10, -0.11),
-    (0x6d06_7daf, -0.10),
-    (0xe46b_eb24, -0.09),
-    (0xb6a2_0f91, -0.08),
-    (0x0944_b4cd, -0.07),
-    (0xd32f_48ab, -0.06),
-    (0x2e33_7eaa, -0.05),
-    (0xf865_130e, -0.04),
-    (0x31c2_05c7, -0.03),
-    (0x1bf8_da35, -0.02),
-    (0x5aac_579b, -0.01),
-    (0xa43d_c78e, 0.01),
-    (0x96b2_ac78, 0.02),
-    (0x87d1_0eb5, 0.03),
-    (0x6a52_d3b9, 0.04),
-    (0x203b_4013, 0.05),
-    (0x3710_6dbd, 0.06),
-    (0x4bef_977b, 0.07),
-    (0x5a7a_3490, 0.08),
-    (0xdf85_3ea8, 0.09),
-    (0x7561_54f6, 0.10),
-    (0x270f_b850, 0.11),
-    (0x1ae6_1ffd, 0.12),
-    (0xbcb9_63a5, 0.13),
-    (0xae72_c718, 0.14),
-    (0x602d_2a8e, 0.15),
-    (0x51ef_8e13, 0.16),
-    (0xed21_c475, 0.17),
-    (0xa0dd_2bf1, 0.18),
-    (0x92a3_8f7e, 0.19),
-    (0x5c91_2476, 0.20),
-    (0xb7e8_db30, 0.21),
-    (0x5aa0_20a0, 0.22),
-    (0x513e_0ddc, 0.23),
-    (0x7efd_e95b, 0.24),
-    (0xf5a5_d6a5, 0.25),
-    (0xa49b_3495, 0.26),
-    (0x960c_9778, 0.27),
-    (0xc418_738f, 0.28),
-    (0xddff_275c, 0.29),
-    (0x5971_80f7, 0.30),
-];
+/// The 60 ride-height slot measurements in slot order: -0.01..-0.30, then +0.01..+0.30 m.
+fn height_slot_size(index: usize) -> f32 {
+    if index < 30 { -((index + 1) as f32) * 0.01 } else { ((index - 29) as f32) * 0.01 }
+}
 
-/// What an item of `kind` measures, from the measurements above; an item not measured keeps its place
-/// after the measured ones.
-fn size(kind: usize, item: u32) -> f32 {
-    let table: &[(u32, f32)] = match kind {
-        WHEEL_WIDTH => &WIDTH_SIZES,
-        SUSPENSION => &HEIGHT_SIZES,
-        _ => return 0.0,
-    };
-    table.iter().find(|&&(id, _)| id == item).map_or(f32::INFINITY, |&(_, size)| size)
+/// The order the game's own slot list ranks items in, from the measured position sizes: the same slot
+/// layout the single before-split rows had (16 widths, 60 heights), so the split width rows keep that ramp.
+fn slot_order(kind: usize, len: usize) -> Option<Vec<usize>> {
+    let mut order: Vec<usize> = (0..len).collect();
+    match kind {
+        WHEEL_WIDTH_FRONT | WHEEL_WIDTH_REAR if len == WIDTH_SLOT_SIZES.len() => {
+            order.sort_by(|&a, &b| WIDTH_SLOT_SIZES[a].total_cmp(&WIDTH_SLOT_SIZES[b]).then(a.cmp(&b)));
+        }
+        SUSPENSION if len == 60 => {
+            order.sort_by(|&a, &b| height_slot_size(a).total_cmp(&height_slot_size(b)).then(a.cmp(&b)));
+        }
+        _ => return None,
+    }
+    Some(order)
 }
 
 /// What the menu sees: per kind, the items the car can take.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Offer {
-    pub items: [Vec<u32>; 7],
+    pub items: [Vec<u32>; 8],
 }
 
 struct State {
@@ -135,17 +69,17 @@ struct State {
     model: u64,
     offer: Offer,
     /// What is on, per kind (by HORIZON).
-    on: [Option<u32>; 7],
+    on: [Option<u32>; 8],
     /// What the menu asks, per kind.
-    want: [Option<u32>; 7],
+    want: [Option<u32>; 8],
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     car: None,
     model: 0,
-    offer: Offer { items: [const { Vec::new() }; 7] },
-    on: [None; 7],
-    want: [None; 7],
+    offer: Offer { items: [const { Vec::new() }; 8] },
+    on: [None; 8],
+    want: [None; 8],
 });
 
 fn base() -> usize {
@@ -185,15 +119,18 @@ fn items(id: u32, cat: u32) -> Vec<u32> {
     out
 }
 
-/// The row's ramp: stock first, then the car's items by measured size, the smallest first.
+/// The row's ramp: stock first, then the car's items in the measured slot order, the smallest first.
 pub fn entries(kind: usize) -> Vec<Option<u32>> {
     let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut items = st.offer.items[kind].clone();
+    let items = st.offer.items[kind].clone();
     if items.is_empty() {
         return Vec::new();
     }
-    items.sort_by(|&a, &b| size(kind, a).total_cmp(&size(kind, b)));
-    std::iter::once(None).chain(items.into_iter().map(Some)).collect()
+    let order = match slot_order(kind, items.len()) {
+        Some(order) => order.into_iter().map(|i| items[i]).collect(),
+        None => items,
+    };
+    std::iter::once(None).chain(order.into_iter().map(Some)).collect()
 }
 
 fn next_entry(ramp: &[Option<u32>], current: Option<u32>, up: bool) -> Option<u32> {
@@ -212,8 +149,7 @@ pub fn step(kind: usize, current: Option<u32>, up: bool) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HEIGHT_SIZES, WIDTH_SIZES, next_entry, size};
-    use super::{SUSPENSION, WHEEL_WIDTH};
+    use super::{SUSPENSION, WHEEL_WIDTH_FRONT, next_entry, slot_order};
 
     #[test]
     fn stock_is_the_left_end_and_the_items_go_up_by_size() {
@@ -231,17 +167,19 @@ mod tests {
 
     #[test]
     fn the_measurements_rank_narrow_before_wide_and_low_before_high() {
-        assert!(WIDTH_SIZES.windows(2).all(|pair| pair[0].1 < pair[1].1));
-        assert!(HEIGHT_SIZES.windows(2).all(|pair| pair[0].1 < pair[1].1));
-        // Stock is not in either table, so it stays the first place of the ramp.
-        assert!(size(WHEEL_WIDTH, 0x235d_0ae3) < size(WHEEL_WIDTH, 0x3e52_6e60));
-        assert!(size(SUSPENSION, 0x3606_1667) < size(SUSPENSION, 0x5971_80f7));
-        assert_eq!(size(WHEEL_WIDTH, 0x0000_0001), f32::INFINITY);
+        let w = slot_order(WHEEL_WIDTH_FRONT, 16).unwrap();
+        assert_eq!(w, vec![15, 14, 13, 5, 4, 3, 0, 1, 2, 6, 7, 8, 9, 10, 11, 12]);
+        let h = slot_order(SUSPENSION, 60).unwrap();
+        assert_eq!(h.first().copied(), Some(29));
+        assert_eq!(h.get(29).copied(), Some(0));
+        assert_eq!(h.get(30).copied(), Some(30));
+        assert_eq!(h.last().copied(), Some(59));
+        assert!(slot_order(WHEEL_WIDTH_FRONT, 7).is_none());
     }
 }
 
 /// Asks for all kinds at once (a saved tune).
-pub fn set_all(want: [Option<u32>; 7]) {
+pub fn set_all(want: [Option<u32>; 8]) {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).want = want;
 }
 
@@ -279,7 +217,7 @@ pub(super) fn tick(v: Entity) {
         }
         st.car = Some(v);
         // A new car carries its own parts: what HORIZON put on is put on this one too.
-        st.on = [None; 7];
+        st.on = [None; 8];
     }
     for k in 0..KINDS.len() {
         let (on, want) = (st.on[k], st.want[k]);

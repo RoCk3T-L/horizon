@@ -35,7 +35,7 @@ pub struct Setup {
     /// Handling (experimental): multipliers of the car's own and set values.
     pub h: Handling,
     /// Stance: the game's part picked per kind (`stance::KINDS`), none stock.
-    pub stance: [Option<u32>; 7],
+    pub stance: [Option<u32>; 8],
     /// Free stance (camber, track).
     pub wheels: Wheels,
     /// dB added to the car's sounds.
@@ -48,7 +48,7 @@ pub struct Setup {
 
 pub use crate::bench_route::wheels::Stance as Wheels;
 
-pub const STOCK: Setup = Setup { hp: None, mult: 1.0, top_add: 0, h: handling::STOCK, stance: [None; 7], wheels: crate::bench_route::wheels::STOCK, volume: 0.0, engine: None, cam: 0 };
+pub const STOCK: Setup = Setup { hp: None, mult: 1.0, top_add: 0, h: handling::STOCK, stance: [None; 8], wheels: crate::bench_route::wheels::STOCK, volume: 0.0, engine: None, cam: 0 };
 
 struct State {
     setup: Setup,
@@ -109,12 +109,40 @@ fn load() -> State {
                         let opt = |v: &str| v.parse::<f32>().ok().filter(|x| x.is_finite());
                         let h = &mut setup.h;
                         match k {
-                            "grip" => h.grip = opt(v).unwrap_or(1.0),
+                            // An older save: one grip multiplier for both axles.
+                            "grip" => {
+                                let x = opt(v).unwrap_or(1.0);
+                                h.grip_front = x;
+                                h.grip_rear = x;
+                            }
                             "steer" => h.steer = opt(v).unwrap_or(1.0),
                             "brake" => h.brake = opt(v).unwrap_or(1.0),
                             "handbrake" => h.handbrake = opt(v).unwrap_or(1.0),
-                            "damping" => h.damping = opt(v).unwrap_or(1.0),
-                            "antiroll" => h.antiroll = opt(v).unwrap_or(1.0),
+                            "bmpf" => h.bump_front = opt(v).unwrap_or(1.0),
+                            "bmpr" => h.bump_rear = opt(v).unwrap_or(1.0),
+                            "rbnf" => h.rebound_front = opt(v).unwrap_or(1.0),
+                            "rbnr" => h.rebound_rear = opt(v).unwrap_or(1.0),
+                            // An older save: one damping multiplier for both channels of an axle.
+                            "dampf" => {
+                                let x = opt(v).unwrap_or(1.0);
+                                h.bump_front = x;
+                                h.rebound_front = x;
+                            }
+                            "dampr" => {
+                                let x = opt(v).unwrap_or(1.0);
+                                h.bump_rear = x;
+                                h.rebound_rear = x;
+                            }
+                            "spa" => h.spring_a = opt(v).unwrap_or(1.0),
+                            "spb" => h.spring_b = opt(v).unwrap_or(1.0),
+                            // An older save: one multiplier for both axles; the bias keys are dropped.
+                            "damping" => {
+                                let x = opt(v).unwrap_or(1.0);
+                                h.bump_front = x;
+                                h.bump_rear = x;
+                                h.rebound_front = x;
+                                h.rebound_rear = x;
+                            }
                             "mass" => h.mass = opt(v).unwrap_or(1.0),
                             "drag" => h.drag = opt(v).unwrap_or(1.0),
                             "dff" => h.downforce_front = opt(v).unwrap_or(1.0),
@@ -154,7 +182,7 @@ fn load() -> State {
                             _ if k.starts_with("stance") => {
                                 if let (Ok(i), Ok(item)) =
                                     (k[6..].parse::<usize>(), u32::from_str_radix(v.trim_start_matches("0x"), 16))
-                                    && i < 7
+                                    && i < setup.stance.len()
                                 {
                                     setup.stance[i] = Some(item);
                                 }
@@ -186,8 +214,9 @@ fn write(st: &State) {
         let hp = s.hp.map_or("-".to_owned(), |h| format!("{h:.0}"));
         let h = &s.h;
         let mut extra = format!(
-            " grip={:.2} gripf={:.2} gripr={:.2} steer={:.2} brake={:.2} handbrake={:.2} damping={:.2} antiroll={:.2} mass={:.2} dff={:.2} dfr={:.2} drag={:.2} final={:.2}",
-            h.grip, h.grip_front, h.grip_rear, h.steer, h.brake, h.handbrake, h.damping, h.antiroll,
+            " gripf={:.2} gripr={:.2} steer={:.2} brake={:.2} handbrake={:.2} bmpf={:.2} bmpr={:.2} rbnf={:.2} rbnr={:.2} spa={:.2} spb={:.2} mass={:.2} dff={:.2} dfr={:.2} drag={:.2} final={:.2}",
+            h.grip_front, h.grip_rear, h.steer, h.brake, h.handbrake, h.bump_front, h.bump_rear,
+            h.rebound_front, h.rebound_rear, h.spring_a, h.spring_b,
             h.mass, h.downforce_front, h.downforce_rear, h.drag, h.final_drive
         );
         for (i, k) in h.ratios.iter().enumerate() {
@@ -478,17 +507,18 @@ pub fn power_text(s: &Setup) -> String {
     match (kept_hp(), s.hp) {
         (Some(stock), Some(hp)) => fill(t.power_change, &[&format!("{stock:.0}"), &format!("{hp:.0}")]),
         (Some(stock), None) => fill(t.power, &[&format!("{stock:.0}")]),
-        (None, Some(hp)) => fill(t.power, &[&format!("{hp:.0}")]),
-        (None, None) if (s.mult - 1.0).abs() > 1e-3 => format!("x{:.2}", s.mult),
-        (None, None) => t.stock.to_owned(),
+        // Without a stock horsepower reading the floor only applies the multiplier: show that, not a HP
+        // target the engine cannot be given yet.
+        _ if (s.mult - 1.0).abs() > 1e-3 => format!("x{:.2}", s.mult),
+        _ => t.stock.to_owned(),
     }
 }
 
 /// The engine power row's bar: how far toward the most.
 pub fn power_share(s: &Setup) -> f32 {
     match (s.hp, kept_hp()) {
-        (Some(hp), _) => hp / HP_MOST,
-        (None, Some(stock)) => stock / HP_MOST,
+        (Some(hp), Some(_)) => hp / HP_MOST,
+        (_, Some(stock)) => stock / HP_MOST,
         _ => (s.mult - 0.25) / (MULT_MOST - 0.25),
     }
 }
@@ -496,7 +526,6 @@ pub fn power_share(s: &Setup) -> f32 {
 /// A handling row (experimental).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HRow {
-    Grip,
     GripFront,
     GripRear,
     Steer,
@@ -512,8 +541,12 @@ pub enum HRow {
     DriveGripFront,
     DriveGripRear,
     Height,
-    Damping,
-    AntiRoll,
+    BumpFront,
+    BumpRear,
+    ReboundFront,
+    ReboundRear,
+    SpringA,
+    SpringB,
     Mass,
     DownforceFront,
     DownforceRear,
@@ -527,7 +560,6 @@ impl HRow {
     pub fn label(self) -> String {
         let t = lang::t();
         match self {
-            HRow::Grip => t.h_grip.to_owned(),
             HRow::GripFront => t.h_grip_front.to_owned(),
             HRow::GripRear => t.h_grip_rear.to_owned(),
             HRow::Steer => t.h_steer.to_owned(),
@@ -543,8 +575,12 @@ impl HRow {
             HRow::DriveGripFront => t.h_drive_grip_front.to_owned(),
             HRow::DriveGripRear => t.h_drive_grip_rear.to_owned(),
             HRow::Height => t.h_height.to_owned(),
-            HRow::Damping => t.h_damping.to_owned(),
-            HRow::AntiRoll => t.h_antiroll.to_owned(),
+            HRow::BumpFront => t.h_bump_front.to_owned(),
+            HRow::BumpRear => t.h_bump_rear.to_owned(),
+            HRow::ReboundFront => t.h_rebound_front.to_owned(),
+            HRow::ReboundRear => t.h_rebound_rear.to_owned(),
+            HRow::SpringA => t.h_spring_a.to_owned(),
+            HRow::SpringB => t.h_spring_b.to_owned(),
             HRow::Mass => t.h_mass.to_owned(),
             HRow::DownforceFront => t.h_downforce_front.to_owned(),
             HRow::DownforceRear => t.h_downforce_rear.to_owned(),
@@ -571,8 +607,8 @@ pub fn step_handling(row: HRow, up: bool) {
     let own = handling::stock().unwrap_or_default();
     // A preset is a whole set of drive values, not one: picked, it is written over the car.
     if row == HRow::DrivePreset {
-        let next = (DRIVE_PRESET.load(Ordering::Relaxed) + if up { 1 } else { 3 }) % 4;
-        DRIVE_PRESET.store(next, Ordering::Relaxed);
+        let cur = drive_preset_of(&setup().h);
+        let next = if cur < 4 { (cur + if up { 1 } else { 3 }) % 4 } else if up { 1 } else { 3 };
         change(|s| apply_preset(next, &mut s.h));
         return;
     }
@@ -581,7 +617,6 @@ pub fn step_handling(row: HRow, up: bool) {
         let h = &mut s.h;
         let stance = &mut s.stance;
         match row {
-            HRow::Grip => step_mult(&mut h.grip, up, 0.05, 0.3, 3.0),
             HRow::GripFront => step_mult(&mut h.grip_front, up, 0.05, 0.3, 3.0),
             HRow::GripRear => step_mult(&mut h.grip_rear, up, 0.05, 0.3, 3.0),
             HRow::Steer => step_mult(&mut h.steer, up, 0.05, 0.5, 2.0),
@@ -599,8 +634,12 @@ pub fn step_handling(row: HRow, up: bool) {
                 let kind = crate::bench_route::stance::SUSPENSION;
                 stance[kind] = crate::bench_route::stance::step(kind, stance[kind], up);
             }
-            HRow::Damping => step_mult(&mut h.damping, up, 0.1, 0.1, 10.0),
-            HRow::AntiRoll => step_mult(&mut h.antiroll, up, 0.1, 0.0, 10.0),
+            HRow::BumpFront => step_mult(&mut h.bump_front, up, 0.1, 0.1, 10.0),
+            HRow::BumpRear => step_mult(&mut h.bump_rear, up, 0.1, 0.1, 10.0),
+            HRow::ReboundFront => step_mult(&mut h.rebound_front, up, 0.1, 0.1, 10.0),
+            HRow::ReboundRear => step_mult(&mut h.rebound_rear, up, 0.1, 0.1, 10.0),
+            HRow::SpringA => step_mult(&mut h.spring_a, up, 0.1, 0.0, 10.0),
+            HRow::SpringB => step_mult(&mut h.spring_b, up, 0.1, 0.0, 10.0),
             HRow::Mass => step_mult(&mut h.mass, up, 0.05, 0.5, 2.0),
             HRow::DownforceFront => step_mult(&mut h.downforce_front, up, 0.1, 0.0, 5.0),
             HRow::DownforceRear => step_mult(&mut h.downforce_rear, up, 0.1, 0.0, 5.0),
@@ -621,8 +660,22 @@ fn step_abs(v: &mut Option<f32>, own: f32, up: bool, step: f32, lo: f32, hi: f32
     *v = if (next - own).abs() < step / 2.0 { None } else { Some(next) };
 }
 
-/// The drive preset picked (0: the car's own, 1: rear, 2: all wheels, 3: front).
-static DRIVE_PRESET: AtomicU32 = AtomicU32::new(0);
+/// The drive preset the current values match (0: the car's own, 1: rear, 2: all wheels, 3: front, 4: values
+/// changed by hand), read from the setup so a loaded tune or a manual edit shows what is really set.
+fn drive_preset_of(h: &Handling) -> u32 {
+    let front = |v: [f32; 4]| h.front_drive == v.map(Some);
+    if h.drive_bias.is_none() && h.front_drive.iter().all(Option::is_none) {
+        0
+    } else if h.drive_bias == Some(0.0) && front([0.0; 4]) {
+        1
+    } else if h.drive_bias == Some(0.6) && front([0.7, 0.7, 1.0, 0.5]) {
+        2
+    } else if h.drive_bias == Some(1.0) && front([0.75, 0.75, 1.0, 1.0]) {
+        3
+    } else {
+        4
+    }
+}
 
 /// What each drive preset writes: the share of drive at the front, and the front axle's drive setup. The
 /// game keeps one such setup on every driven axle: a front-drive car carries 0.75 / 0.75 / 1.0 / 1.0, an all
@@ -693,7 +746,6 @@ pub fn handling_text(row: HRow, s: &Setup) -> (String, bool, f32) {
     // A multiplier row: its value, whether it differs from the car's own, and where it sits on its scale.
     let mult = |v: f32, lo: f32, hi: f32| (format!("x{v:.2}"), (v - 1.0).abs() > 1e-3, share(v, lo, hi));
     match row {
-        HRow::Grip => mult(h.grip, 0.3, 3.0),
         HRow::GripFront => mult(h.grip_front, 0.3, 3.0),
         HRow::GripRear => mult(h.grip_rear, 0.3, 3.0),
         HRow::Steer => match own {
@@ -712,15 +764,16 @@ pub fn handling_text(row: HRow, s: &Setup) -> (String, bool, f32) {
         HRow::Handbrake => mult(h.handbrake, 0.2, 5.0),
         HRow::BrakeBias => {
             let v = h.brake_bias.or(own.map(|o| o.brake_bias)).unwrap_or(0.5);
-            (fill(t.brake_bias, &[&format!("{:.0}", v * 100.0)]), h.brake_bias.is_some(), v.clamp(0.0, 1.0))
+            (fill(t.bias_front, &[&format!("{:.0}", v * 100.0)]), h.brake_bias.is_some(), v.clamp(0.0, 1.0))
         }
         HRow::DriveBias => {
             let v = h.drive_bias.or(own.map(|o| o.drive_bias.max(0.0))).unwrap_or(0.0);
             (split(v), h.drive_bias.is_some(), v.clamp(0.0, 1.0))
         }
         HRow::DrivePreset => {
-            let p = DRIVE_PRESET.load(Ordering::Relaxed);
-            (t.preset[(p as usize).min(3)].to_owned(), p != 0, p as f32 / 3.0)
+            let p = drive_preset_of(h);
+            let text = if p < 4 { t.preset[p as usize] } else { t.preset_custom };
+            (text.to_owned(), p != 0, (p as f32 / 3.0).min(1.0))
         }
         HRow::FrontCoupling => abs_text(h.front_drive[0], own.map_or(0.0, |o| o.front_drive[0]), 0.0, 3.0),
         HRow::FrontPreload => abs_text(h.front_drive[1], own.map_or(0.0, |o| o.front_drive[1]), 0.0, 3.0),
@@ -729,8 +782,12 @@ pub fn handling_text(row: HRow, s: &Setup) -> (String, bool, f32) {
         HRow::DriveGripFront => mult(h.drive_grip_front, 0.0, 3.0),
         HRow::DriveGripRear => mult(h.drive_grip_rear, 0.0, 3.0),
         HRow::Height => stance_text(crate::bench_route::stance::SUSPENSION, s.stance[crate::bench_route::stance::SUSPENSION]),
-        HRow::Damping => mult(h.damping, 0.1, 10.0),
-        HRow::AntiRoll => mult(h.antiroll, 0.0, 10.0),
+        HRow::BumpFront => mult(h.bump_front, 0.1, 10.0),
+        HRow::BumpRear => mult(h.bump_rear, 0.1, 10.0),
+        HRow::ReboundFront => mult(h.rebound_front, 0.1, 10.0),
+        HRow::ReboundRear => mult(h.rebound_rear, 0.1, 10.0),
+        HRow::SpringA => mult(h.spring_a, 0.0, 10.0),
+        HRow::SpringB => mult(h.spring_b, 0.0, 10.0),
         HRow::Mass => match own {
             Some(o) if o.mass_kg > 0.0 => (
                 if (h.mass - 1.0).abs() > 1e-3 {
@@ -777,7 +834,8 @@ pub enum WRow {
     CamberRear,
     TrackFront,
     TrackRear,
-    Width,
+    WidthFront,
+    WidthRear,
 }
 
 impl WRow {
@@ -788,7 +846,8 @@ impl WRow {
             WRow::CamberRear => t.w_camber_rear,
             WRow::TrackFront => t.w_track_front,
             WRow::TrackRear => t.w_track_rear,
-            WRow::Width => t.w_width,
+            WRow::WidthFront => t.w_width_front,
+            WRow::WidthRear => t.w_width_rear,
         }
     }
 }
@@ -806,8 +865,12 @@ pub fn step_wheels(row: WRow, up: bool) {
             WRow::CamberRear => step_to(&mut w.camber_rear, up, 0.5, -15.0, 15.0),
             WRow::TrackFront => step_to(&mut w.track_front, up, 0.005, -0.10, 0.25),
             WRow::TrackRear => step_to(&mut w.track_rear, up, 0.005, -0.10, 0.25),
-            WRow::Width => {
-                let kind = crate::bench_route::stance::WHEEL_WIDTH;
+            WRow::WidthFront => {
+                let kind = crate::bench_route::stance::WHEEL_WIDTH_FRONT;
+                stance[kind] = crate::bench_route::stance::step(kind, stance[kind], up);
+            }
+            WRow::WidthRear => {
+                let kind = crate::bench_route::stance::WHEEL_WIDTH_REAR;
                 stance[kind] = crate::bench_route::stance::step(kind, stance[kind], up);
             }
         }
@@ -827,7 +890,14 @@ pub fn wheels_text(row: WRow, s: &Setup) -> (String, bool, f32) {
         WRow::CamberRear => deg(w.camber_rear),
         WRow::TrackFront => cm(w.track_front),
         WRow::TrackRear => cm(w.track_rear),
-        WRow::Width => stance_text(crate::bench_route::stance::WHEEL_WIDTH, s.stance[crate::bench_route::stance::WHEEL_WIDTH]),
+        WRow::WidthFront => {
+            let kind = crate::bench_route::stance::WHEEL_WIDTH_FRONT;
+            stance_text(kind, s.stance[kind])
+        }
+        WRow::WidthRear => {
+            let kind = crate::bench_route::stance::WHEEL_WIDTH_REAR;
+            stance_text(kind, s.stance[kind])
+        }
     }
 }
 

@@ -58,7 +58,6 @@ static GEARBOX_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// `Some`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Handling {
-    pub grip: f32,
     /// Multipliers of the car's own tyre peak and sliding grip, an axle each (0: the front axle). The wheels
     /// component's tyre table holds one entry per axle (two on every car logged so far), so this is as split
     /// as the game's own data allows: there is no per-surface grip in the handling components.
@@ -67,10 +66,15 @@ pub struct Handling {
     pub steer: f32,
     pub brake: f32,
     pub handbrake: f32,
-    /// Multiplier of the car's own bump (compression) and rebound damping: one number, every axle.
-    pub damping: f32,
-    /// Multiplier of the car's own anti-roll bars: one number, every axle.
-    pub antiroll: f32,
+    /// Multipliers of the car's own bump (compression) damping (+0x08), an axle each (0: the front axle).
+    pub bump_front: f32,
+    pub bump_rear: f32,
+    /// Multipliers of the car's own rebound damping (+0x0c), an axle each (0: the front axle).
+    pub rebound_front: f32,
+    pub rebound_rear: f32,
+    /// TEST: multipliers of the two per-axle vertical spring coefficients (+0xb4 and +0xb8), all axles.
+    pub spring_a: f32,
+    pub spring_b: f32,
     pub mass: f32,
     /// Multipliers of the car's own downforce coefficients, an axle each (0: the front axle).
     pub downforce_front: f32,
@@ -100,14 +104,17 @@ pub struct Handling {
 pub const RPM_PER_RAD_S: f32 = 60.0 / std::f32::consts::TAU;
 
 pub const STOCK: Handling = Handling {
-    grip: 1.0,
     grip_front: 1.0,
     grip_rear: 1.0,
     steer: 1.0,
     brake: 1.0,
     handbrake: 1.0,
-    damping: 1.0,
-    antiroll: 1.0,
+    bump_front: 1.0,
+    bump_rear: 1.0,
+    rebound_front: 1.0,
+    rebound_rear: 1.0,
+    spring_a: 1.0,
+    spring_b: 1.0,
     mass: 1.0,
     downforce_front: 1.0,
     downforce_rear: 1.0,
@@ -168,8 +175,8 @@ struct Own {
     awd: [f32; 6],
     /// The car's own front / rear drive grip (+0x88, +0x8c).
     drive_grip: [f32; 2],
-    /// Per suspension axle: (comp damp, rebound damp, upper, lower, raise, anti-roll).
-    axles: Vec<[f32; 6]>,
+    /// Per suspension axle: (comp damp, rebound damp, upper, lower, raise, spring +0xb4, spring +0xb8).
+    axles: Vec<[f32; 7]>,
     /// The engine's top speed, RPM (0 when the transmission said nothing usable): what a shift point can
     /// be set up to.
     max_rpm: f32,
@@ -722,7 +729,7 @@ fn read_own(c: &Comps) -> Option<Own> {
         if axles > 0x10000 && n <= 8 {
             for i in 0..u64::from(n) {
                 let a = axles + i * 0xf0;
-                own.axles.push([pg.rd(a + 0x08)?, pg.rd(a + 0x0c)?, pg.rd(a + 0x8c)?, pg.rd(a + 0x90)?, pg.rd(a + 0x9c)?, pg.rd(a + 0xb8)?]);
+                own.axles.push([pg.rd(a + 0x08)?, pg.rd(a + 0x0c)?, pg.rd(a + 0x8c)?, pg.rd(a + 0x90)?, pg.rd(a + 0x9c)?, pg.rd(a + 0xb4)?, pg.rd(a + 0xb8)?]);
             }
         }
     }
@@ -742,10 +749,14 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>) {
         || h.front_drive != was.front_drive
         || h.drive_grip_front != was.drive_grip_front
         || h.drive_grip_rear != was.drive_grip_rear
-        || h.grip != was.grip
         || h.grip_front != was.grip_front
         || h.grip_rear != was.grip_rear;
-    let suspension = h.damping != was.damping || h.antiroll != was.antiroll;
+    let suspension = h.bump_front != was.bump_front
+        || h.bump_rear != was.bump_rear
+        || h.rebound_front != was.rebound_front
+        || h.rebound_rear != was.rebound_rear
+        || h.spring_a != was.spring_a
+        || h.spring_b != was.spring_b;
     let downforce = h.downforce_front != was.downforce_front || h.downforce_rear != was.downforce_rear;
     if let Some(ch) = c.chassis
         && own.mass > 0.0
@@ -798,7 +809,7 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>) {
             for (i, (peak, sliding)) in own.tyres.iter().enumerate() {
                 // One table entry an axle, the front first: each takes its own multiplier.
                 let axle = if i == 0 { h.grip_front } else { h.grip_rear };
-                let k = h.grip * axle;
+                let k = axle;
                 let e = tyres + i as u64 * 0x34;
                 wr(e + 0x24, peak * k);
                 wr(e + 0x28, sliding * k);
@@ -811,11 +822,18 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>) {
     {
         for (i, a) in own.axles.iter().enumerate() {
             let at = axles + i as u64 * 0xf0;
-            // Damping (bump and rebound together) and the anti-roll bars are one multiplier each, the same on
-            // every axle.
-            wr(at + 0x08, a[0] * h.damping);
-            wr(at + 0x0c, a[1] * h.damping);
-            wr(at + 0xb8, a[5] * h.antiroll);
+            // The first axle is the front one; the rest take the rear's numbers. Bump (+0x08) and rebound
+            // (+0x0c) damping are separate channels, each with its own per-axle multiplier.
+            let (bump, rebound) = if i == 0 {
+                (h.bump_front, h.rebound_front)
+            } else {
+                (h.bump_rear, h.rebound_rear)
+            };
+            wr(at + 0x08, a[0] * bump);
+            wr(at + 0x0c, a[1] * rebound);
+            // +0xb4 and +0xb8 are the two vertical spring terms the force solver (0x1e9d80) reads.
+            wr(at + 0xb4, a[5] * h.spring_a);
+            wr(at + 0xb8, a[6] * h.spring_b);
         }
     }
     if let Some(d) = c.downforce
@@ -946,7 +964,7 @@ pub(super) fn tick(v: Entity) {
                 let axle = c.comps.suspension.and_then(|s| rd::<u64>(s + 0x08));
                 tracing::info!(
                     spring = axle.and_then(|a| rd::<f32>(a + 0xb4)).unwrap_or(-1.0),
-                    roll = axle.and_then(|a| rd::<f32>(a + 0xb8)).unwrap_or(-1.0),
+                    spring_b = axle.and_then(|a| rd::<f32>(a + 0xb8)).unwrap_or(-1.0),
                     raise = axle.and_then(|a| rd::<f32>(a + 0x9c)).unwrap_or(-1.0),
                     bias = c.comps.wheels.and_then(|w| rd::<f32>(w + 0x60)).unwrap_or(-1.0),
                     "horizon handling: after set-up"
