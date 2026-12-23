@@ -131,6 +131,8 @@ pub struct Offer {
 
 struct State {
     car: Option<Entity>,
+    /// The model key the items were read for: a car's items are its model's, not the instance's.
+    model: u64,
     offer: Offer,
     /// What is on, per kind (by HORIZON).
     on: [Option<u32>; 7],
@@ -140,6 +142,7 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State {
     car: None,
+    model: 0,
     offer: Offer { items: [const { Vec::new() }; 7] },
     on: [None; 7],
     want: [None; 7],
@@ -256,19 +259,26 @@ pub(super) fn tick(v: Entity) {
     if st.car != Some(v) {
         let Some(ptr) = super::handling::vehicle_ptr(v) else { return };
         let Some(id) = rd::<u32>(ptr + 0x9c) else { return };
-        let mut offer = Offer::default();
-        for (k, (_, cats)) in KINDS.iter().enumerate() {
-            for &cat in *cats {
-                let got = items(id, cat);
-                if !got.is_empty() {
-                    offer.items[k] = got;
-                    break;
+        // Another car of a model whose items are known needs no queries (each is one of the game's own
+        // calls): the same model offers the same parts.
+        let model = super::call(super::GET_ENTITY_MODEL, &[v.0[0], v.0[1]]).map_or(0, |r| r[0]);
+        if model == 0 || model != st.model {
+            let mut offer = Offer::default();
+            for (k, (_, cats)) in KINDS.iter().enumerate() {
+                for &cat in *cats {
+                    let got = items(id, cat);
+                    if !got.is_empty() {
+                        offer.items[k] = got;
+                        break;
+                    }
                 }
             }
+            tracing::info!(counts = ?offer.items.iter().map(Vec::len).collect::<Vec<_>>(), "horizon stance: the car's parts");
+            st.model = model;
+            st.offer = offer;
         }
-        tracing::info!(counts = ?offer.items.iter().map(Vec::len).collect::<Vec<_>>(), "horizon stance: the car's parts");
         st.car = Some(v);
-        st.offer = offer;
+        // A new car carries its own parts: what HORIZON put on is put on this one too.
         st.on = [None; 7];
     }
     for k in 0..KINDS.len() {

@@ -764,6 +764,62 @@ fn idle() {
 /// When the idle look last ran (fifty times a second at most).
 static LOOK_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// The look's tick number: a resolve or a wheel-component lookup made in one tick is shared by every module
+/// that asks for it, since each such call into the game waits on its own locks.
+static TICK: AtomicU64 = AtomicU64::new(0);
+
+/// The vehicle the look works on, and when the player got into it: a car's first moments are the game's own
+/// work (streaming, the seat, the audio), and ours waits for that to be over. The game's own entry work
+/// measured 208 ms of stall in the log (2026-12-22), so the window is that with margin. It runs once per car
+/// entered, on no timer of its own — it is not the wheel set-up's cadence (`RESETUP_AFTER`).
+static ENTERED: Mutex<Option<(Entity, Instant)>> = Mutex::new(None);
+const SETTLE: Duration = Duration::from_millis(500);
+
+/// Whether the game's own entry work has had its time on `v` (the first sight of a car is never settled).
+fn settled(v: Entity, now: Instant) -> bool {
+    let mut entered = ENTERED.lock().unwrap_or_else(|e| e.into_inner());
+    match *entered {
+        Some((car, at)) if car == v => now.duration_since(at) >= SETTLE,
+        _ => {
+            *entered = Some((v, now));
+            false
+        }
+    }
+}
+
+/// Readable checks already made in one pass over the game's memory. A pass touches a handful of pages, and
+/// one `VirtualQuery` for every field read is what made a component-table scan take about 100 ms in this
+/// process (2026-12-22). Only the pass's own checks are kept: the pages are looked at again next pass.
+pub(super) struct Pages {
+    checked: Vec<(u64, bool)>,
+}
+
+impl Pages {
+    pub(super) fn new() -> Pages {
+        Pages { checked: Vec::with_capacity(16) }
+    }
+
+    fn page(&mut self, page: u64) -> bool {
+        if let Some(&(_, ok)) = self.checked.iter().find(|(at, _)| *at == page) {
+            return ok;
+        }
+        let ok = readable(page, 0x1000);
+        self.checked.push((page, ok));
+        ok
+    }
+
+    /// A value of the game's memory, if the pages it lies in are readable.
+    pub(super) fn rd<T: Copy>(&mut self, at: u64) -> Option<T> {
+        let first = at & !0xfff;
+        let last = (at + size_of::<T>() as u64 - 1) & !0xfff;
+        if !self.page(first) || (last != first && !self.page(last)) {
+            return None;
+        }
+        // SAFETY: the pages were just checked committed and readable.
+        Some(unsafe { (at as *const T).read_unaligned() })
+    }
+}
+
 /// The idle look, twenty times a second: the tune onto the player's car, and each submodule's own step.
 fn idle_look() {
     let now = Instant::now();
@@ -775,10 +831,12 @@ fn idle_look() {
         *last = Some(now);
     }
     let Ok(Some(v)) = my_vehicle() else {
+        *ENTERED.lock().unwrap_or_else(|e| e.into_inner()) = None;
         carvol::tick(None);
         smoke::tick(None, None);
         return;
     };
+    TICK.fetch_add(1, Ordering::Relaxed);
     if let Ok(r) = call(GET_ENTITY_SPEED, &[v.0[0], v.0[1]]) {
         DRIVE_CARS.fetch_add(1, Ordering::Relaxed);
         SPEED.store(i64::from(r[0] as u32), Ordering::Relaxed);
@@ -788,15 +846,22 @@ fn idle_look() {
     let at = Instant::now();
     apply_tune(v);
     let tune = at.elapsed().as_micros() as u64;
+    // Just in: the game's own entry work comes first, and the modules' work is spread over the looks after
+    // it, one a look. The whole lot in one tick stalled the script thread for about 250 ms and left a 208 ms
+    // gap in the presents, every time a car was entered (2026-12-22).
+    if !settled(v, now) {
+        note_steps([tune, 0, 0, 0, 0, 0]);
+        return;
+    }
+    static STEP: AtomicU64 = AtomicU64::new(0);
+    let step = STEP.fetch_add(1, Ordering::Relaxed) % 3;
     let at = Instant::now();
-    handling::tick(v);
-    let handling = at.elapsed().as_micros() as u64;
-    let at = Instant::now();
-    stance::tick(v);
-    let stance = at.elapsed().as_micros() as u64;
-    let at = Instant::now();
-    wheels::tick(v);
-    let wheels = at.elapsed().as_micros() as u64;
+    match step {
+        0 => handling::tick(v),
+        1 => stance::tick(v),
+        _ => wheels::tick(v),
+    }
+    let took = at.elapsed().as_micros() as u64;
     let at = Instant::now();
     carvol::tick(Some(v));
     let carvol = at.elapsed().as_micros() as u64;
@@ -805,7 +870,14 @@ fn idle_look() {
     smoke::tick(Some(v), ptr);
     enginesnd::tick(Some(v), ptr);
     let fx = at.elapsed().as_micros() as u64;
-    note_steps([tune, handling, stance, wheels, carvol, fx]);
+    note_steps([
+        tune,
+        if step == 0 { took } else { 0 },
+        if step == 1 { took } else { 0 },
+        if step == 2 { took } else { 0 },
+        carvol,
+        fx,
+    ]);
 }
 
 /// The hook is in for the menu.

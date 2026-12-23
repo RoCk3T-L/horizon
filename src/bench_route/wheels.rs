@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 use super::{BASE, Entity, guarded, readable};
 
-const GET_WHEEL_COMP: usize = 0x515_d910;
 const SET_CAMBER: usize = 0x5f_1ab0;
 const SET_TRACK: usize = 0x5f_1480;
 const REBUILD_AXLES: usize = 0x5e_d160;
@@ -91,8 +90,7 @@ fn setter(rva: usize, kind: u8, w: u64, a: f32, flag: u8) -> bool {
 fn read_car(v: Entity) -> Option<Car> {
     let ptr = super::handling::vehicle_ptr(v)?;
     let id: u32 = rd(ptr + 0x9c)?;
-    // SAFETY: the game's getter (entity id) under the guard.
-    let wc = unsafe { guarded(base() + GET_WHEEL_COMP, id as usize, 0) }.ok().filter(|&w| w > 0x10000)?;
+    let wc = super::handling::wheel_comp(id)?;
     let n: i32 = rd(wc + 0x94)?;
     let arr: u64 = rd(wc + 0x98)?;
     if !(1..=10).contains(&n) || arr < 0x10000 {
@@ -136,8 +134,7 @@ pub(super) fn tick(v: Entity) {
     // The wheels as they are now (a full refresh makes new wheel objects): by index, the own values kept.
     let Some(ptr) = super::handling::vehicle_ptr(v) else { return };
     let Some(id) = rd::<u32>(ptr + 0x9c) else { return };
-    // SAFETY: the game's getter (entity id) under the guard.
-    let Some(wc) = (unsafe { guarded(base() + GET_WHEEL_COMP, id as usize, 0) }).ok().filter(|&w| w > 0x10000) else { return };
+    let Some(wc) = super::handling::wheel_comp(id) else { return };
     let (Some(n), Some(arr)) = (rd::<i32>(wc + 0x94), rd::<u64>(wc + 0x98)) else { return };
     if n as usize != c.wheels.len() || arr < 0x10000 {
         return;

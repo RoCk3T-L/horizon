@@ -17,7 +17,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::{BASE, Entity, guarded, readable};
+use super::{BASE, Entity, Pages, guarded, readable};
 use std::sync::atomic::Ordering;
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
@@ -187,6 +187,9 @@ struct Own {
 struct Car {
     vehicle: Entity,
     ptr: u64,
+    /// The entity id read from `ptr` (+0x9c): a script handle can be handed to another vehicle, and the
+    /// cached object would then be a stale one.
+    id: u32,
     own: Own,
     /// The components as the car's table held them the last time the table was read (before an edit):
     /// REDLINE reads it at every edit, which is what keeps a tune from being written into a copy the game
@@ -202,6 +205,43 @@ struct Car {
     applied: Option<Handling>,
     /// When the wheels are set up again (a burst of edits is left to settle first).
     resetup_at: Option<Instant>,
+    /// The tune the wheels were last set up from: the same values again ask for no second set-up.
+    resetup_for: Option<Handling>,
+    /// When the wheels were last set up: a rebuild right after it is its own echo, not an edit.
+    set_up_at: Option<Instant>,
+    /// How far the read of this car has got (a stage a look).
+    stage: Stage,
+}
+
+/// How far the read of a car has got: its object, its component table, its own values, then ready to edit.
+/// A whole read in one tick is what stalled the script thread when a car was entered (2026-12-22: 246 ms of
+/// the game's script time, a 208 ms gap in the presents).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Object,
+    Table,
+    Own,
+    Ready,
+}
+
+impl Car {
+    fn new(vehicle: Entity) -> Car {
+        Car {
+            vehicle,
+            ptr: 0,
+            id: 0,
+            own: Own::default(),
+            comps: Comps { chassis: None, wheels: None, suspension: None, downforce: None },
+            slots: Vec::new(),
+            watch: Vec::new(),
+            owned: Vec::new(),
+            applied: None,
+            resetup_at: None,
+            resetup_for: None,
+            set_up_at: None,
+            stage: Stage::Object,
+        }
+    }
 }
 
 /// How long the edits are left to settle before the wheels are set up again: the game's re-setup is what
@@ -254,8 +294,25 @@ fn call1(rva: usize, a: u64) -> Option<u64> {
     unsafe { guarded(base() as usize + rva, a as usize, 0) }.ok()
 }
 
-/// The vehicle's object from its script handle (as GET_ENTITY_MODEL's handler does, under its lock).
+/// The vehicle's object from its script handle (as GET_ENTITY_MODEL's handler does, under its lock), once a
+/// tick: every module wants it, and each resolve enters the game's own lock.
 pub(super) fn vehicle_ptr(v: Entity) -> Option<u64> {
+    let tick = super::TICK.load(Ordering::Relaxed);
+    {
+        let cache = PTR.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((car, at, ptr)) = *cache
+            && car == v
+            && at == tick
+        {
+            return (ptr > 0x10000).then_some(ptr);
+        }
+    }
+    let ptr = resolve(v).unwrap_or(0);
+    *PTR.lock().unwrap_or_else(|e| e.into_inner()) = Some((v, tick, ptr));
+    (ptr > 0x10000).then_some(ptr)
+}
+
+fn resolve(v: Entity) -> Option<u64> {
     let handle = Box::new(v.0);
     let lock = base() + NATIVE_LOCK as u64;
     call1(LOCK_ENTER, lock)?;
@@ -264,32 +321,57 @@ pub(super) fn vehicle_ptr(v: Entity) -> Option<u64> {
     p.filter(|&p| p > 0x10000)
 }
 
+/// The wheel component of one entity id, looked up once a tick: it is one of the game's own calls, and
+/// several modules want it.
+pub(super) fn wheel_comp(id: u32) -> Option<u64> {
+    let tick = super::TICK.load(Ordering::Relaxed);
+    {
+        let cache = WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached, at, ptr)) = *cache
+            && cached == id
+            && at == tick
+        {
+            return (ptr > 0x10000).then_some(ptr);
+        }
+    }
+    let ptr = call1(GET_WHEEL_COMP, u64::from(id)).filter(|&w| w > 0x10000).unwrap_or(0);
+    *WHEEL.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, tick, ptr));
+    (ptr > 0x10000).then_some(ptr)
+}
+
+/// The caches above: (entity or entity id, tick, pointer).
+static PTR: Mutex<Option<(Entity, u64, u64)>> = Mutex::new(None);
+static WHEEL: Mutex<Option<(u32, u64, u64)>> = Mutex::new(None);
+
 /// The car's component table: (pointer array, group count, groups).
 fn table(veh: u64) -> Option<(u64, u32, u64)> {
-    let id: u32 = rd(veh + 0x9c)?;
-    let wc = call1(GET_WHEEL_COMP, u64::from(id)).filter(|&w| w > 0x10000)?;
-    let w0: u64 = rd(rd::<u64>(wc + 0x98)?)?;
-    let c: u64 = rd(w0 + 0x1168)?;
-    let arr: u64 = rd(c + 0x18)?;
-    let groups: u32 = rd(c + 0x20)?;
-    let gp: u64 = rd(c + 0x28)?;
+    let mut pg = Pages::new();
+    let id: u32 = pg.rd(veh + 0x9c)?;
+    let wc = wheel_comp(id)?;
+    let w0p: u64 = pg.rd(wc + 0x98)?;
+    let w0: u64 = pg.rd(w0p)?;
+    let c: u64 = pg.rd(w0 + 0x1168)?;
+    let arr: u64 = pg.rd(c + 0x18)?;
+    let groups: u32 = pg.rd(c + 0x20)?;
+    let gp: u64 = pg.rd(c + 0x28)?;
     (arr > 0x10000 && gp > 0x10000 && groups > 0 && groups <= 64).then_some((arr, groups, gp))
 }
 
 /// Every slot of the table: (the array slot's address, the component).
 fn slots(veh: u64) -> Vec<(u64, u64)> {
     let Some((arr, groups, gp)) = table(veh) else { return Vec::new() };
+    let mut pg = Pages::new();
     let mut out = Vec::new();
     for g in 0..u64::from(groups) {
         let group = gp + g * 0x90;
         for i in 0..16u64 {
-            let Some(ctrl) = rd::<u8>(group + i) else { continue };
+            let Some(ctrl) = pg.rd::<u8>(group + i) else { continue };
             if ctrl & 0x80 != 0 {
                 continue;
             }
-            let Some(index) = rd::<u32>(group + 16 + i * 8 + 4) else { continue };
+            let Some(index) = pg.rd::<u32>(group + 16 + i * 8 + 4) else { continue };
             let at = arr + u64::from(index) * 8;
-            if let Some(comp) = rd::<u64>(at).filter(|&c| c > 0x10000) {
+            if let Some(comp) = pg.rd::<u64>(at).filter(|&c| c > 0x10000) {
                 out.push((at, comp));
             }
         }
@@ -442,8 +524,18 @@ pub(super) unsafe fn install_gearbox_hook(base: usize, size: usize) {
     tracing::info!(stub = format!("{:#x}", stub as usize), "horizon probe: the gearbox update is hooked (read-only: the transmission object is only noted)");
 }
 
+/// The probe's log lines (`HORIZON_PROBE=1`): static-analysis evidence, not the mod's own work, and each
+/// pass of it reads the car's whole slot table.
+fn probing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HORIZON_PROBE").is_ok_and(|v| !v.is_empty() && v.trim() != "0"))
+}
+
 /// What the transmission object holds, once per car, against the car's own drivetrain component.
 fn probe_gearbox(veh: u64) {
+    if !probing() {
+        return;
+    }
     let gb = GEARBOX_SEEN.load(Ordering::Relaxed);
     if gb <= 0x10000 || GEARBOX_LOGGED.load(Ordering::Relaxed) == gb {
         return;
@@ -483,17 +575,19 @@ fn probe_gearbox(veh: u64) {
 /// Reads the car's gearbox tables once the hook has seen its transmission object: the ratios at `+0x28` and
 /// the per-gear up-shift speeds at `+0x48`, both eight entries (0 the reverse gear, the forward gears after
 /// it, `+0xd4` the count). Kept as they were, so every edit is a multiplier of the car's own.
-fn learn_gearbox(car: &mut Car) {
-    if car.own.gearbox != 0 {
-        return;
-    }
+fn learn_gearbox(car: &mut Car) -> bool {
     let gb = GEARBOX_SEEN.load(Ordering::Relaxed);
     if gb <= 0x10000 || rd::<u64>(gb).unwrap_or(0) != car.ptr {
-        return;
+        return false;
+    }
+    // The same object as last read: nothing new. A different one owned by the car (the game rebuilt the
+    // transmission) is read again, or the tune would be written through its stale tables.
+    if car.own.gearbox == gb {
+        return false;
     }
     let gears = rd::<u32>(gb + 0xd4).unwrap_or(0).clamp(1, 8);
-    let Some(ratios) = rd::<u64>(gb + 0x28).filter(|&p| p > 0x10000) else { return };
-    let Some(ups) = rd::<u64>(gb + 0x48).filter(|&p| p > 0x10000) else { return };
+    let Some(ratios) = rd::<u64>(gb + 0x28).filter(|&p| p > 0x10000) else { return false };
+    let Some(ups) = rd::<u64>(gb + 0x48).filter(|&p| p > 0x10000) else { return false };
     car.own.ratios = (0..u64::from(gears)).map(|i| rd::<f32>(ratios + i * 4).unwrap_or(0.0)).collect();
     car.own.ups = (0..u64::from(gears)).map(|i| rd::<f32>(ups + i * 4).unwrap_or(0.0)).collect();
     car.own.gears = gears;
@@ -509,7 +603,8 @@ fn learn_gearbox(car: &mut Car) {
         st.shift_rpm = stock_rpm;
         st.shift_top = top;
     }
-    tracing::info!(gearbox = format!("{gb:#x}"), gears, top, ratios = ?car.own.ratios, up = ?car.own.ups, "horizon probe: the car's gearbox tables read");
+    tracing::info!(gearbox = format!("{gb:#x}"), gears, top, "horizon handling: the car's gearbox tables read");
+    true
 }
 
 /// The forward gears' stock values: their count, their ratios and their up-shift speeds in RPM (0 where the
@@ -535,12 +630,16 @@ fn gear_stock(own: &Own) -> (u32, [f32; 8], [f32; 8]) {
 
 /// Writes the asked gear ratios and shift points over the car's own (the forward gears only: the reverse
 /// gear, index 0, is left as it is, and so is the top gear's up-shift entry, the game's "never" mark).
-fn write_gearbox(own: &Own, h: &Handling, was: Option<Handling>) {
+fn write_gearbox(veh: u64, own: &Own, h: &Handling, was: Option<Handling>) {
     let was = was.unwrap_or(STOCK);
     // Nothing asked for here that was not already in: a slider of another block writes nothing at all.
     if own.gearbox == 0
         || (h.ratios == was.ratios && h.shift_rpm == was.shift_rpm && h.final_drive == was.final_drive)
     {
+        return;
+    }
+    // The transmission object must still be this car's: the tables it points at could be freed ones.
+    if rd::<u64>(own.gearbox) != Some(veh) {
         return;
     }
     let Some(ratios) = rd::<u64>(own.gearbox + 0x28).filter(|&p| p > 0x10000) else { return };
@@ -577,50 +676,53 @@ fn make_own(at: u64, comp: u64, owned: &mut Vec<u64>) -> Option<u64> {
     // SAFETY: the car's component array slot (read above), pointed at the game-made copy.
     unsafe { (at as *mut u64).write_unaligned(copy) };
     owned.push(copy);
-    tracing::info!(component = format!("{comp:#x}"), copy = format!("{copy:#x}"), "horizon handling: component made the car's own");
     Some(copy)
 }
 
 fn read_own(c: &Comps) -> Option<Own> {
     let w = c.wheels?;
+    let mut pg = Pages::new();
+    let mass = c.chassis.and_then(|ch| pg.rd::<f32>(ch + 0x08)).unwrap_or(0.0);
+    let drag = c.chassis.and_then(|ch| pg.rd::<f32>(ch + 0x0c)).unwrap_or(0.0);
+    let downforce = [
+        c.downforce.and_then(|d| pg.rd::<f32>(d + 0x08)).unwrap_or(0.0),
+        c.downforce.and_then(|d| pg.rd::<f32>(d + 0x0c)).unwrap_or(0.0),
+    ];
     let mut own = Own {
-        mass: c.chassis.and_then(|ch| rd(ch + 0x08)).unwrap_or(0.0),
-        steer: rd(w + 0x08)?,
-        drive_bias: rd(w + 0x60)?,
+        mass,
+        steer: pg.rd(w + 0x08)?,
+        drive_bias: pg.rd(w + 0x60)?,
         awd: [
-            rd(w + 0x64)?,
-            rd(w + 0x68)?,
-            rd(w + 0x70)?,
-            rd(w + 0x74)?,
-            rd(w + 0x78)?,
-            rd(w + 0x114)?,
+            pg.rd(w + 0x64)?,
+            pg.rd(w + 0x68)?,
+            pg.rd(w + 0x70)?,
+            pg.rd(w + 0x74)?,
+            pg.rd(w + 0x78)?,
+            pg.rd(w + 0x114)?,
         ],
-        drive_grip: [rd(w + 0x88)?, rd(w + 0x8c)?],
-        brake: rd(w + 0xb4)?,
-        brake_bias: rd(w + 0xb8)?,
-        handbrake: rd(w + 0xcc)?,
-        downforce: [
-            c.downforce.and_then(|d| rd(d + 0x08)).unwrap_or(0.0),
-            c.downforce.and_then(|d| rd(d + 0x0c)).unwrap_or(0.0),
-        ],
-        drag: c.chassis.and_then(|ch| rd(ch + 0x0c)).unwrap_or(0.0),
+        drive_grip: [pg.rd(w + 0x88)?, pg.rd(w + 0x8c)?],
+        brake: pg.rd(w + 0xb4)?,
+        brake_bias: pg.rd(w + 0xb8)?,
+        handbrake: pg.rd(w + 0xcc)?,
+        downforce,
+        drag,
         ..Own::default()
     };
-    let tyres: u64 = rd(w + 0x1f8)?;
-    let n: u16 = rd(w + 0x200)?;
+    let tyres: u64 = pg.rd(w + 0x1f8)?;
+    let n: u16 = pg.rd(w + 0x200)?;
     if tyres > 0x10000 && n <= 8 {
         for i in 0..u64::from(n) {
             let e = tyres + i * 0x34;
-            own.tyres.push((rd(e + 0x24)?, rd(e + 0x28)?));
+            own.tyres.push((pg.rd(e + 0x24)?, pg.rd(e + 0x28)?));
         }
     }
     if let Some(s) = c.suspension {
-        let axles: u64 = rd(s + 0x08)?;
-        let n: u16 = rd(s + 0x10)?;
+        let axles: u64 = pg.rd(s + 0x08)?;
+        let n: u16 = pg.rd(s + 0x10)?;
         if axles > 0x10000 && n <= 8 {
             for i in 0..u64::from(n) {
                 let a = axles + i * 0xf0;
-                own.axles.push([rd(a + 0x08)?, rd(a + 0x0c)?, rd(a + 0x8c)?, rd(a + 0x90)?, rd(a + 0x9c)?, rd(a + 0xb8)?]);
+                own.axles.push([pg.rd(a + 0x08)?, pg.rd(a + 0x0c)?, pg.rd(a + 0x8c)?, pg.rd(a + 0x90)?, pg.rd(a + 0x9c)?, pg.rd(a + 0xb8)?]);
             }
         }
     }
@@ -754,37 +856,102 @@ fn resetup(veh: u64) {
     tracing::info!(done, "horizon handling: wheels set up again");
 }
 
+/// One stage of the read of a new car (its object, its component table, its own values); true once the car
+/// is read and its tune can be written.
+fn read_stage(v: Entity) -> bool {
+    let mut guard = CAR.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_none_or(|c| c.vehicle != v) {
+        *guard = Some(Car::new(v));
+        return false;
+    }
+    // The script handle can be handed to another vehicle: the cached object would then be a stale one.
+    if guard.as_ref().is_some_and(|c| c.stage == Stage::Ready && c.id != 0 && rd::<u32>(c.ptr + 0x9c) != Some(c.id)) {
+        *guard = Some(Car::new(v));
+        return false;
+    }
+    let Some(car) = guard.as_mut() else { return false };
+    match car.stage {
+        Stage::Ready => true,
+        Stage::Object => {
+            if let Some(ptr) = vehicle_ptr(v) {
+                car.ptr = ptr;
+                car.id = rd::<u32>(ptr + 0x9c).unwrap_or(0);
+                car.stage = Stage::Table;
+            }
+            false
+        }
+        Stage::Table => {
+            let (comps, slot_list) = comps(car.ptr);
+            car.comps = comps;
+            car.watch = watch(&slot_list);
+            car.slots = slot_list;
+            car.stage = Stage::Own;
+            false
+        }
+        Stage::Own => {
+            let ptr = car.ptr;
+            match read_own(&car.comps) {
+                Some(own) => {
+                    tracing::info!(vehicle = format!("{ptr:#x}"), mass = own.mass, steer = own.steer, drive_bias = own.drive_bias, awd = ?own.awd, drive_grip = ?own.drive_grip, brake = own.brake, brake_bias = own.brake_bias, tyres = own.tyres.len(), axles = own.axles.len(), "horizon handling: the car's own values");
+                    *STOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Stock {
+                        steer_deg: own.steer.to_degrees(),
+                        brake_bias: own.brake_bias,
+                        drive_bias: own.drive_bias,
+                        mass_kg: own.mass,
+                        front_drive: [own.awd[2], own.awd[3], own.awd[4], own.awd[5]],
+                        drive_grip: own.drive_grip,
+                        ..Stock::default()
+                    });
+                    car.own = own;
+                }
+                None => {
+                    tracing::info!(vehicle = format!("{ptr:#x}"), chassis = car.comps.chassis.is_some(), wheels = car.comps.wheels.is_some(), suspension = car.comps.suspension.is_some(), downforce = car.comps.downforce.is_some(), "horizon handling: components not all found; off for this car");
+                    *STOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    car.ptr = 0;
+                }
+            }
+            car.stage = Stage::Ready;
+            false
+        }
+    }
+}
+
 /// From the idle look, with the player in `v`: applies what is asked when it or the car changed (ten
 /// times a second at most), and sets the wheels up again once the edits have settled.
 pub(super) fn tick(v: Entity) {
     // The wheel re-setup queued after a change: it is the costly call (the game rebuilds the wheels, the
     // axles and the render state), so it waits for the edits to stop rather than running at every step of a
     // held slider.
-    let due = {
+    {
         let mut car = CAR.lock().unwrap_or_else(|e| e.into_inner());
-        match car.as_mut() {
-            Some(c) if c.vehicle == v => c.resetup_at.filter(|&at| Instant::now() >= at).map(|_| {
-                c.resetup_at = None;
-                c.ptr
-            }),
-            _ => None,
-        }
-    };
-    if let Some(ptr) = due.filter(|&p| p != 0) {
-        resetup(ptr);
-        // What the components hold once the game has set the wheels up again: were the game to re-copy the
-        // handling from the model's own data here, the edits would be gone and the car would not change.
-        let car = CAR.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = car.as_ref() {
-            let axle = c.comps.suspension.and_then(|s| rd::<u64>(s + 0x08));
-            let wheels = c.comps.wheels;
-            tracing::info!(
-                spring = axle.and_then(|a| rd::<f32>(a + 0xb4)).unwrap_or(-1.0),
-                roll = axle.and_then(|a| rd::<f32>(a + 0xb8)).unwrap_or(-1.0),
-                raise = axle.and_then(|a| rd::<f32>(a + 0x9c)).unwrap_or(-1.0),
-                bias = wheels.and_then(|w| rd::<f32>(w + 0x60)).unwrap_or(-1.0),
-                "horizon handling: after set-up"
-            );
+        if let Some(c) = car.as_mut().filter(|c| c.vehicle == v)
+            && c.resetup_at.is_some_and(|at| Instant::now() >= at)
+        {
+            let ptr = c.ptr;
+            c.resetup_at = None;
+            if ptr != 0 {
+                resetup(ptr);
+                c.set_up_at = Some(Instant::now());
+                // The game's own set-up may write the model's values back over the components the tune is
+                // in, or replace the components themselves: the table is read again before anything is
+                // written, so the tune never goes into copies the game has freed or put aside.
+                let (fresh, slot_list) = comps(ptr);
+                c.comps = fresh;
+                c.slots = slot_list;
+                c.watch = watch(&c.slots);
+                c.owned.clear();
+                c.applied = None;
+                // What the components hold once the game has set the wheels up again: were the game to
+                // re-copy the handling from the model's own data here, the edits would be gone.
+                let axle = c.comps.suspension.and_then(|s| rd::<u64>(s + 0x08));
+                tracing::info!(
+                    spring = axle.and_then(|a| rd::<f32>(a + 0xb4)).unwrap_or(-1.0),
+                    roll = axle.and_then(|a| rd::<f32>(a + 0xb8)).unwrap_or(-1.0),
+                    raise = axle.and_then(|a| rd::<f32>(a + 0x9c)).unwrap_or(-1.0),
+                    bias = c.comps.wheels.and_then(|w| rd::<f32>(w + 0x60)).unwrap_or(-1.0),
+                    "horizon handling: after set-up"
+                );
+            }
         }
     }
     {
@@ -794,38 +961,17 @@ pub(super) fn tick(v: Entity) {
         }
         *last = Some(Instant::now());
     }
+    // A car not read yet: one stage of its read a look.
+    if !read_stage(v) {
+        return;
+    }
     let (want, _) = *WANT.lock().unwrap_or_else(|e| e.into_inner());
     let mut car = CAR.lock().unwrap_or_else(|e| e.into_inner());
-    if car.as_ref().is_none_or(|c| c.vehicle != v) {
-        let Some(ptr) = vehicle_ptr(v) else { return };
-        let (c, slot_list) = comps(ptr);
-        let Some(own) = read_own(&c) else {
-            tracing::info!(vehicle = format!("{ptr:#x}"), chassis = c.chassis.is_some(), wheels = c.wheels.is_some(), suspension = c.suspension.is_some(), downforce = c.downforce.is_some(), "horizon handling: components not all found; off for this car");
-            *car = Some(Car { vehicle: v, ptr: 0, own: Own::default(), comps: c, slots: slot_list, watch: Vec::new(), owned: Vec::new(), applied: Some(want), resetup_at: None });
-            *STOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            return;
-        };
-        tracing::info!(vehicle = format!("{ptr:#x}"), mass = own.mass, steer = own.steer, drive_bias = own.drive_bias, awd = ?own.awd, drive_grip = ?own.drive_grip, brake = own.brake, brake_bias = own.brake_bias, tyres = own.tyres.len(), axles = own.axles.len(), "horizon handling: the car's own values");
-        *STOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Stock {
-            steer_deg: own.steer.to_degrees(),
-            brake_bias: own.brake_bias,
-            drive_bias: own.drive_bias,
-            mass_kg: own.mass,
-            front_drive: [own.awd[2], own.awd[3], own.awd[4], own.awd[5]],
-            drive_grip: own.drive_grip,
-            ..Stock::default()
-        });
-        let watched = watch(&slot_list);
-        *car = Some(Car { vehicle: v, ptr, own, comps: c, slots: slot_list, watch: watched, owned: Vec::new(), applied: None, resetup_at: None });
-    }
-    // The game can replace a car's components of its own (a rebuild, a respawn, an upgrade): the copies the
-    // tune was written into would then be left aside, with `applied` still saying the tune is on and the
-    // car left stock. The slots are a few reads, so they are looked at every time: a tuned car that no
-    // longer holds them is read again and its tune put on from the top.
+    // The game can replace a car's components of its own (a rebuild, an upgrade, a mod item put on). The
+    // object and the car's own values are still the car's: only the slots are read again. Reading the whole
+    // car here, as this used to, is what made every rebuild cost a frame (2026-12-22).
     let replaced = car.as_ref().is_some_and(|c| {
-        c.applied.is_some_and(|h| h != STOCK)
-            && c.ptr != 0
-            && c.watch.iter().any(|&(at, comp)| rd::<u64>(at) != Some(comp))
+        c.ptr != 0 && !c.watch.is_empty() && c.watch.iter().any(|&(at, comp)| rd::<u64>(at) != Some(comp))
     });
     if replaced {
         // Once a second at most: were the game to replace them every look, the tune would be cloned again
@@ -834,14 +980,33 @@ pub(super) fn tick(v: Entity) {
         if at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             *at = Some(Instant::now());
             tracing::info!("horizon handling: the car's components were replaced; the tune is put on again");
-            *car = None;
-            return;
+            if let Some(c) = car.as_mut() {
+                let (comps, slot_list) = comps(c.ptr);
+                c.comps = comps;
+                c.watch = watch(&slot_list);
+                c.slots = slot_list;
+                c.owned.clear();
+                c.applied = None;
+                // A rebuild right after the wheels were set up is the set-up's own echo (the game re-copies
+                // the model's values when it rebuilds): the tune goes back in, and no second set-up is asked
+                // for, or the car would rebuild itself every `RESETUP_AFTER` — half a second — frame after
+                // frame (2026-12-23). A rebuild later than that is an edit's doing (a part put on, an
+                // upgrade), and there the wheels really are on the components just replaced: one set-up.
+                if !c.set_up_at.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
+                    c.resetup_for = None;
+                }
+            }
         }
+        return;
     }
     let Some(car) = car.as_mut().filter(|c| c.ptr != 0) else { return };
     probe_gearbox(car.ptr);
-    learn_gearbox(car);
+    let relearned = learn_gearbox(car);
     if car.applied == Some(want) {
+        // The transmission object was rebuilt: put the gearbox tune on the new tables.
+        if relearned {
+            write_gearbox(car.ptr, &car.own, &want, None);
+        }
         return;
     }
     // Stock asked of a car never edited: nothing to do.
@@ -881,13 +1046,16 @@ pub(super) fn tick(v: Entity) {
         car.watch = watch(&car.slots);
     }
     write(&car.comps, &car.own, &want, car.applied);
-    write_gearbox(&car.own, &want, car.applied);
+    write_gearbox(car.ptr, &car.own, &want, car.applied);
     // The wheels are set up again only for what they cache (the tyres, the suspension, the drive shares):
     // a change to anything else — the chassis, the steer lock, the brakes, the downforce, the gearbox — is
-    // read live and costs no frame at all.
-    let wheels = car.applied.is_none_or(|was| needs_resetup(was, want));
+    // read live and costs no frame at all. And only once for a given tune: putting the same values back
+    // after the game has rebuilt the components asks for no set-up again, or the car would rebuild itself
+    // about once a second, frame after frame (2026-12-22).
+    let wheels = car.applied.is_none_or(|was| needs_resetup(was, want)) && car.resetup_for != Some(want);
     if wheels {
         car.resetup_at = Some(Instant::now() + RESETUP_AFTER);
+        car.resetup_for = Some(want);
     }
     car.applied = Some(want);
     let mut logged = WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());

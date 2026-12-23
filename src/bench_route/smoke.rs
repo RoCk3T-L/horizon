@@ -18,7 +18,6 @@ use super::{
     START_PTFX_LOOPED_ON_BONE, STOP_PARTICLE_FX_LOOPED, USE_PARTICLE_FX_ASSET, call, f, flag, guarded, int, readable,
 };
 
-const GET_WHEEL_COMP: usize = 0x515_d910;
 const WHEEL_SLIP: usize = 0x4f5_1140;
 
 const WHEEL_CORE: u32 = 0x3e27_3e61;
@@ -131,8 +130,7 @@ fn slip(w: u64) -> Option<f32> {
 /// The most slip of the front and of the rear wheels.
 fn axle_slip(ptr: u64) -> Option<(f32, f32)> {
     let id: u32 = rd(ptr + 0x9c)?;
-    // SAFETY: the game's getter (entity id) under the guard.
-    let wc = unsafe { guarded(base() + GET_WHEEL_COMP, id as usize, 0) }.ok().filter(|&w| w > 0x10000)?;
+    let wc = super::handling::wheel_comp(id)?;
     let n: i32 = rd(wc + 0x94)?;
     let arr: u64 = rd(wc + 0x98)?;
     if !(1..=10).contains(&n) || arr < 0x10000 {

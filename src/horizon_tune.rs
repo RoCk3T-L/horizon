@@ -384,7 +384,17 @@ pub fn tick() {
         let model = car.unwrap_or_default();
         st.setup = match st.saved.get(&model) {
             Some(s) if st.autoload => {
-                tracing::info!(car = %car_name(model), ?s, "horizon: saved tune loaded");
+                tracing::info!(
+                    car = %car_name(model),
+                    hp = ?s.hp,
+                    mult = s.mult,
+                    top_add = s.top_add,
+                    stance = ?s.stance,
+                    engine = ?s.engine,
+                    cam = s.cam,
+                    volume = s.volume,
+                    "horizon: saved tune loaded"
+                );
                 *s
             }
             _ => STOCK,
