@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::{BASE, Entity, Pages, guarded, readable};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
@@ -41,6 +41,7 @@ const VT_DOWNFORCE: usize = 0x655_94a0;
 const VT_WHEELS: usize = 0x655_94c0;
 const VT_SUSPENSION: usize = 0x655_94e0;
 const VT_DRIVETRAIN: usize = 0x655_9520;
+const VT_DAMAGE: usize = 0x655_9640;
 /// The gearbox update (build 1.0.2.1): its first argument is the transmission's runtime object. Nothing on
 /// the vehicle side points at that object, so it is learned here, once.
 const GEARBOX_UPDATE: usize = 0x519_9c60;
@@ -72,9 +73,12 @@ pub struct Handling {
     /// Multipliers of the car's own rebound damping (+0x0c), an axle each (0: the front axle).
     pub rebound_front: f32,
     pub rebound_rear: f32,
-    /// TEST: multipliers of the two per-axle vertical spring coefficients (+0xb4 and +0xb8), all axles.
-    pub spring_a: f32,
-    pub spring_b: f32,
+    /// TEST: multipliers of the two per-axle vertical spring coefficients (+0xb4 and +0xb8), an axle each
+    /// (0: the front axle).
+    pub spring_a_front: f32,
+    pub spring_a_rear: f32,
+    pub spring_b_front: f32,
+    pub spring_b_rear: f32,
     pub mass: f32,
     /// Multipliers of the car's own downforce coefficients, an axle each (0: the front axle).
     pub downforce_front: f32,
@@ -98,6 +102,30 @@ pub struct Handling {
     pub ratios: [f32; 8],
     /// Per forward gear: the engine speed the gear shifts up at, RPM (0: the car's own).
     pub shift_rpm: [f32; 8],
+    /// Share of traction at the front (0 to 1).
+    pub traction_bias: Option<f32>,
+    /// Low-speed traction loss multiplier (wheels +0x108).
+    pub low_speed_traction_loss: Option<f32>,
+    /// Share of ABS braking at the front (0 to 1).
+    pub abs_bias: Option<f32>,
+    /// Wheel mass, kg (wheels +0x188).
+    pub wheel_mass: Option<f32>,
+    /// Suspension upper travel limits, cm, an axle each (0: the front axle).
+    pub travel_up_front: Option<f32>,
+    pub travel_up_rear: Option<f32>,
+    /// Suspension lower travel limits, cm (negative), an axle each.
+    pub travel_down_front: Option<f32>,
+    pub travel_down_rear: Option<f32>,
+    /// Centre of mass longitudinal offset and height, cm.
+    pub com_long: Option<f32>,
+    pub com_height: Option<f32>,
+    /// Inertia multipliers (x, y, z).
+    pub inertia: [Option<f32>; 3],
+    /// Upshift and downshift delay, ms.
+    pub shift_up_delay: Option<f32>,
+    pub shift_down_delay: Option<f32>,
+    /// Damage multipliers: collision, deformation, engine, weapon.
+    pub damage: [Option<f32>; 4],
 }
 
 /// RPM in a radian a second (the gearbox tables are angular speeds).
@@ -113,8 +141,10 @@ pub const STOCK: Handling = Handling {
     bump_rear: 1.0,
     rebound_front: 1.0,
     rebound_rear: 1.0,
-    spring_a: 1.0,
-    spring_b: 1.0,
+    spring_a_front: 1.0,
+    spring_a_rear: 1.0,
+    spring_b_front: 1.0,
+    spring_b_rear: 1.0,
     mass: 1.0,
     downforce_front: 1.0,
     downforce_rear: 1.0,
@@ -127,6 +157,20 @@ pub const STOCK: Handling = Handling {
     final_drive: 1.0,
     ratios: [1.0; 8],
     shift_rpm: [0.0; 8],
+    traction_bias: None,
+    low_speed_traction_loss: None,
+    abs_bias: None,
+    wheel_mass: None,
+    travel_up_front: None,
+    travel_up_rear: None,
+    travel_down_front: None,
+    travel_down_rear: None,
+    com_long: None,
+    com_height: None,
+    inertia: [None; 3],
+    shift_up_delay: None,
+    shift_down_delay: None,
+    damage: [None; 4],
 };
 
 /// The car's own values, for the menu to show.
@@ -148,6 +192,37 @@ pub struct Stock {
     pub front_drive: [f32; 4],
     /// The car's own front / rear drive grip (+0x88, +0x8c).
     pub drive_grip: [f32; 2],
+    /// The car's own final drive (the drivetrain component's +0x18).
+    pub final_drive: f32,
+    /// The car's own tyre radius, metres (the front wheel's +0x1290).
+    pub tyre_radius: f32,
+    /// The car's own front / rear tyre widths, metres (the wheels' +0x1298).
+    pub tyre_width_front: f32,
+    pub tyre_width_rear: f32,
+    /// The car's own front tyre radius, kept as read for display (the current one is `tyre_radius`).
+    pub tyre_radius_stock: f32,
+    /// The car's own front rim radius, metres (the front wheel's +0x1294).
+    pub rim_radius: f32,
+    /// The car's own front share of traction and ABS.
+    pub traction_bias: f32,
+    pub abs_bias: f32,
+    /// The car's own low-speed traction loss multiplier.
+    pub low_speed_traction_loss: f32,
+    /// The car's own wheel mass, kg.
+    pub wheel_mass_kg: f32,
+    /// The car's own suspension upper / lower travel limits, cm, front then rear.
+    pub travel_up_cm: [f32; 2],
+    pub travel_down_cm: [f32; 2],
+    /// The car's own centre of mass longitudinal offset and height, cm.
+    pub com_long_cm: f32,
+    pub com_height_cm: f32,
+    /// The car's own inertia multipliers (x, y, z).
+    pub inertia: [f32; 3],
+    /// The car's own upshift / downshift delay, ms.
+    pub shift_up_ms: f32,
+    pub shift_down_ms: f32,
+    /// The car's own damage multipliers: collision, deformation, engine, weapon.
+    pub damage: [f32; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -156,6 +231,8 @@ struct Comps {
     wheels: Option<u64>,
     suspension: Option<u64>,
     downforce: Option<u64>,
+    drivetrain: Option<u64>,
+    damage: Option<u64>,
 }
 
 /// One car's stock values (read from its components before any edit).
@@ -184,6 +261,28 @@ struct Own {
     downforce: [f32; 2],
     /// The chassis' air drag coefficient (+0x0c).
     drag: f32,
+    /// The car's own final drive (drivetrain +0x18).
+    final_drive: f32,
+    /// The car's own tyre radius, metres (front wheel +0x1290).
+    tyre_radius: f32,
+    /// The car's own front / rear tyre widths, metres (wheels +0x1298).
+    tyre_width_front: f32,
+    tyre_width_rear: f32,
+    /// The car's own front rim radius, metres (front wheel +0x1294).
+    rim_radius: f32,
+    /// Wheels: traction bias (+0x100), low-speed traction loss (+0x108), ABS bias (+0xdc), wheel mass (+0x188).
+    traction_bias: f32,
+    low_speed_traction_loss: f32,
+    abs_bias: f32,
+    wheel_mass: f32,
+    /// Chassis: centre of mass longitudinal offset and height (+0x24, +0x28), inertia multipliers (+0x30..+0x38).
+    com: [f32; 2],
+    inertia: [f32; 3],
+    /// Drivetrain: upshift / downshift delay in seconds (+0x84, +0x88).
+    shift_up_delay: f32,
+    shift_down_delay: f32,
+    /// Damage multipliers in menu order: collision, deformation, engine, weapon.
+    damage: [f32; 4],
     /// The car's transmission object, once the hook has seen it, with its tables as they were.
     gearbox: u64,
     gears: u32,
@@ -214,10 +313,15 @@ struct Car {
     resetup_at: Option<Instant>,
     /// The tune the wheels were last set up from: the same values again ask for no second set-up.
     resetup_for: Option<Handling>,
+    /// The game replaced the handling components because of an edit of its own (a height item, an
+    /// upgrade): the wheels must be bound to the new components once the tune is back in.
+    rebind: bool,
     /// When the wheels were last set up: a rebuild right after it is its own echo, not an edit.
     set_up_at: Option<Instant>,
     /// How far the read of this car has got (a stage a look).
     stage: Stage,
+    /// When the car's own values were read (the gearbox tables may still be on their way).
+    stock_at: Option<Instant>,
 }
 
 /// How far the read of a car has got: its object, its component table, its own values, then ready to edit.
@@ -238,15 +342,17 @@ impl Car {
             ptr: 0,
             id: 0,
             own: Own::default(),
-            comps: Comps { chassis: None, wheels: None, suspension: None, downforce: None },
+            comps: Comps { chassis: None, wheels: None, suspension: None, downforce: None, drivetrain: None, damage: None },
             slots: Vec::new(),
             watch: Vec::new(),
             owned: Vec::new(),
             applied: None,
             resetup_at: None,
             resetup_for: None,
+            rebind: false,
             set_up_at: None,
             stage: Stage::Object,
+            stock_at: None,
         }
     }
 }
@@ -258,12 +364,19 @@ const RESETUP_AFTER: Duration = Duration::from_millis(500);
 static WANT: Mutex<(Handling, u64)> = Mutex::new((STOCK, 0));
 static CAR: Mutex<Option<Car>> = Mutex::new(None);
 static STOCK_SEEN: Mutex<Option<Stock>> = Mutex::new(None);
+/// The current car's own values are read and its gearbox tables have been seen (or the wait timed out):
+/// the menu shows its full list only then.
+static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The current car has no handling components this mod can tune.
+static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 /// The last "values written" line: a held slider applies ten times a second, and every line is a file
 /// write on the game's own script thread.
 static WRITTEN_AT: Mutex<Option<Instant>> = Mutex::new(None);
 /// The last time a car whose components the game replaced was started over.
 static REPLACED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+/// A height item went on or off: the next component replacement is an edit, not the echo of a set-up.
+static REBIND_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// The handling asked for the player's car.
 pub fn set(h: Handling) {
@@ -276,6 +389,53 @@ pub fn set(h: Handling) {
 /// The player's car's own values, once read.
 pub fn stock() -> Option<Stock> {
     *STOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the player's car's values are loaded enough for the full tune menu.
+pub fn ready() -> bool {
+    READY.load(Ordering::Relaxed)
+}
+
+/// Whether the player's car has no components this mod can tune.
+pub fn failed() -> bool {
+    FAILED.load(Ordering::Relaxed)
+}
+
+/// The player is no longer in a vehicle: the next one has to be read before the full menu shows.
+pub(super) fn leave() {
+    READY.store(false, Ordering::Relaxed);
+    super::forget_readable_pages();
+}
+
+/// The stance module changed a height item: the game will replace the handling components, and the
+/// wheels have to be bound to the replacements (the next `tick` sees the replacement and does it).
+pub(super) fn note_stance_change() {
+    REBIND_PENDING.store(true, Ordering::Relaxed);
+}
+
+/// The current suspension raise of the car's first two axles, metres.
+pub(super) fn current_raise(v: Entity) -> Option<[f32; 2]> {
+    let ptr = vehicle_ptr(v)?;
+    let (c, _) = comps(ptr);
+    let s = c.suspension?;
+    let axles: u64 = rd::<u64>(s + 0x08)?;
+    let n: u16 = rd::<u16>(s + 0x10)?;
+    if axles <= 0x10000 || n < 2 {
+        return None;
+    }
+    Some([rd::<f32>(axles + 0x9c)?, rd::<f32>(axles + 0xf0 + 0x9c)?])
+}
+
+/// Keeps the published tyre radius in step with the wheel the game set up (a wheel rebuild replaces the
+/// wheel objects; the gear chart follows it).
+fn publish_tyre_radius(wc: Option<u64>) {
+    let Some(r) = wc.and_then(tyre_radius_of) else { return };
+    let mut seen = STOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(st) = seen.as_mut()
+        && (st.tyre_radius - r).abs() > 1e-4
+    {
+        st.tyre_radius = r;
+    }
 }
 
 fn base() -> u64 {
@@ -293,6 +453,15 @@ fn wr(at: u64, v: f32) -> bool {
     }
     // SAFETY: a mapped address of a component of the player's car (its own copy, made below).
     unsafe { (at as *mut f32).write_unaligned(v) };
+    true
+}
+
+fn wr_ptr(at: u64, v: u64) -> bool {
+    if !readable(at, 8) {
+        return false;
+    }
+    // SAFETY: a mapped pointer field of the car's own transmission object.
+    unsafe { (at as *mut u64).write_unaligned(v) };
     true
 }
 
@@ -389,7 +558,7 @@ fn slots(veh: u64) -> Vec<(u64, u64)> {
 fn kind(comp: u64) -> Option<usize> {
     let vt: u64 = rd(comp)?;
     let rva = vt.checked_sub(base())? as usize;
-    [VT_CHASSIS, VT_WHEELS, VT_SUSPENSION, VT_DOWNFORCE].iter().position(|&k| k == rva)
+    [VT_CHASSIS, VT_WHEELS, VT_SUSPENSION, VT_DOWNFORCE, VT_DRIVETRAIN, VT_DAMAGE].iter().position(|&k| k == rva)
 }
 
 /// The slots of the components the tune is written into, with the component each holds: the ones to look at
@@ -400,13 +569,15 @@ fn watch(slots: &[(u64, u64)]) -> Vec<(u64, u64)> {
 
 fn comps(veh: u64) -> (Comps, Vec<(u64, u64)>) {
     let slots = slots(veh);
-    let mut c = Comps { chassis: None, wheels: None, suspension: None, downforce: None };
+    let mut c = Comps { chassis: None, wheels: None, suspension: None, downforce: None, drivetrain: None, damage: None };
     for &(_, comp) in &slots {
         match kind(comp) {
             Some(0) => c.chassis = Some(comp),
             Some(1) => c.wheels = Some(comp),
             Some(2) => c.suspension = Some(comp),
             Some(3) => c.downforce = Some(comp),
+            Some(4) => c.drivetrain = Some(comp),
+            Some(5) => c.damage = Some(comp),
             _ => {}
         }
     }
@@ -686,6 +857,90 @@ fn make_own(at: u64, comp: u64, owned: &mut Vec<u64>) -> Option<u64> {
     Some(copy)
 }
 
+/// The front wheel's tyre radius, rim radius and the front / rear tyre widths (metres) through a page-checked
+/// pass: the wheel component's array at +0x98; each wheel's bone +0x11a0, tyre radius +0x1290, rim radius
+/// +0x1294 and tyre width +0x1298 (some builds hold the width in millimetres: values above 10 are taken as
+/// such).
+fn wheel_sizes(pg: &mut Pages, wc: u64) -> (f32, f32, f32, f32) {
+    let Some(n) = pg.rd::<i32>(wc + 0x94) else { return (0.0, 0.0, 0.0, 0.0) };
+    let Some(arr) = pg.rd::<u64>(wc + 0x98) else { return (0.0, 0.0, 0.0, 0.0) };
+    if !(1..=10).contains(&n) || arr < 0x10000 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let (mut radius, mut rim, mut front, mut rear, mut first, mut last) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for i in 0..n as u64 {
+        let Some(wheel) = pg.rd::<u64>(arr + i * 8).filter(|&w| w > 0x10000) else { continue };
+        let bone = pg.rd::<i16>(wheel + 0x11a0).unwrap_or(0);
+        let r = pg.rd::<f32>(wheel + 0x1290).unwrap_or(0.0);
+        let rr = pg.rd::<f32>(wheel + 0x1294).unwrap_or(0.0);
+        let mut w = pg.rd::<f32>(wheel + 0x1298).unwrap_or(0.0);
+        if w > 10.0 {
+            w /= 1000.0;
+        }
+        if radius <= 0.0 && r.is_finite() && (0.05..=2.0).contains(&r) {
+            radius = r;
+        }
+        if rim <= 0.0 && rr.is_finite() && (0.02..=2.5).contains(&rr) {
+            rim = rr;
+        }
+        if w.is_finite() && (0.05..=2.0).contains(&w) {
+            if first <= 0.0 {
+                first = w;
+            }
+            last = w;
+            if matches!(bone, 0x1e | 0x1f) && front <= 0.0 {
+                front = w;
+            } else if matches!(bone, 0x20 | 0x21) && rear <= 0.0 {
+                rear = w;
+            }
+        }
+    }
+    if front <= 0.0 {
+        front = first;
+    }
+    if rear <= 0.0 {
+        rear = last;
+    }
+    (radius, rim, front, rear)
+}
+
+/// The same radius, for the periodic refresh after a wheel rebuild.
+fn tyre_radius_of(wc: u64) -> Option<f32> {
+    let n = rd::<i32>(wc + 0x94)?;
+    let arr = rd::<u64>(wc + 0x98)?;
+    if !(1..=10).contains(&n) || arr < 0x10000 {
+        return None;
+    }
+    let wheel = rd::<u64>(arr)?;
+    if wheel < 0x10000 {
+        return None;
+    }
+    let r = rd::<f32>(wheel + 0x1290)?;
+    (r.is_finite() && (0.05..=2.0).contains(&r)).then_some(r)
+}
+
+/// The drivetrain component's own gear ratios (`fGearRatios`, +0xb8: an `atArray` of floats, reverse
+/// first). The transmission object the gearbox hook learns carries the same table and the up-shift
+/// speeds; this one is already there when the car is entered, so the gear rows can show at once.
+fn drivetrain_ratios(dt: u64, pg: &mut Pages) -> Option<(Vec<f32>, u32)> {
+    let data: u64 = pg.rd(dt + 0xb8)?;
+    let n: u16 = pg.rd(dt + 0xc0)?;
+    if data <= 0x10000 || n == 0 || n > 8 {
+        return None;
+    }
+    let mut ratios = Vec::with_capacity(n as usize);
+    let mut any = false;
+    for i in 0..u64::from(n) {
+        let r = pg.rd::<f32>(data + i * 4)?;
+        if !r.is_finite() || r.abs() > 20.0 {
+            return None;
+        }
+        any |= r.abs() > 1e-6;
+        ratios.push(r);
+    }
+    any.then_some((ratios, u32::from(n)))
+}
+
 fn read_own(c: &Comps) -> Option<Own> {
     let w = c.wheels?;
     let mut pg = Pages::new();
@@ -695,6 +950,36 @@ fn read_own(c: &Comps) -> Option<Own> {
         c.downforce.and_then(|d| pg.rd::<f32>(d + 0x08)).unwrap_or(0.0),
         c.downforce.and_then(|d| pg.rd::<f32>(d + 0x0c)).unwrap_or(0.0),
     ];
+    let final_drive = c
+        .drivetrain
+        .and_then(|d| pg.rd::<f32>(d + 0x18))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0);
+    let (tyre_radius, rim_radius, tyre_width_front, tyre_width_rear) = wheel_sizes(&mut pg, w);
+    let com = [
+        c.chassis.and_then(|ch| pg.rd::<f32>(ch + 0x24)).unwrap_or(0.0),
+        c.chassis.and_then(|ch| pg.rd::<f32>(ch + 0x28)).unwrap_or(0.0),
+    ];
+    let inertia = [
+        c.chassis.and_then(|ch| pg.rd::<f32>(ch + 0x30)).unwrap_or(0.0),
+        c.chassis.and_then(|ch| pg.rd::<f32>(ch + 0x34)).unwrap_or(0.0),
+        c.chassis.and_then(|ch| pg.rd::<f32>(ch + 0x38)).unwrap_or(0.0),
+    ];
+    let (shift_up_delay, shift_down_delay) = c
+        .drivetrain
+        .map(|d| (pg.rd::<f32>(d + 0x84).unwrap_or(0.0), pg.rd::<f32>(d + 0x88).unwrap_or(0.0)))
+        .unwrap_or((0.0, 0.0));
+    let damage = c
+        .damage
+        .map(|d| {
+            [
+                pg.rd::<f32>(d + 0x08).unwrap_or(0.0), // collision
+                pg.rd::<f32>(d + 0x10).unwrap_or(0.0), // deformation
+                pg.rd::<f32>(d + 0x14).unwrap_or(0.0), // engine
+                pg.rd::<f32>(d + 0x0c).unwrap_or(0.0), // weapon
+            ]
+        })
+        .unwrap_or([0.0; 4]);
     let mut own = Own {
         mass,
         steer: pg.rd(w + 0x08)?,
@@ -713,8 +998,29 @@ fn read_own(c: &Comps) -> Option<Own> {
         handbrake: pg.rd(w + 0xcc)?,
         downforce,
         drag,
+        final_drive,
+        tyre_radius,
+        rim_radius,
+        tyre_width_front,
+        tyre_width_rear,
+        traction_bias: pg.rd(w + 0x100).unwrap_or(0.0),
+        low_speed_traction_loss: pg.rd(w + 0x108).unwrap_or(0.0),
+        abs_bias: pg.rd(w + 0xdc).unwrap_or(0.0),
+        wheel_mass: pg.rd(w + 0x188).unwrap_or(0.0),
+        com,
+        inertia,
+        shift_up_delay,
+        shift_down_delay,
+        damage,
         ..Own::default()
     };
+    // The gear ratios are in the drivetrain component too: read them now, before the car is driven.
+    if let Some(dt) = c.drivetrain
+        && let Some((ratios, gears)) = drivetrain_ratios(dt, &mut pg)
+    {
+        own.ratios = ratios;
+        own.gears = gears;
+    }
     let tyres: u64 = pg.rd(w + 0x1f8)?;
     let n: u16 = pg.rd(w + 0x200)?;
     if tyres > 0x10000 && n <= 8 {
@@ -740,7 +1046,11 @@ fn read_own(c: &Comps) -> Option<Own> {
 /// did not move since the last apply is left alone, so a held slider writes only what it steps.
 fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>) {
     let was = was.unwrap_or(STOCK);
-    let chassis = h.mass != was.mass || h.drag != was.drag;
+    let chassis = h.mass != was.mass
+        || h.drag != was.drag
+        || h.com_long != was.com_long
+        || h.com_height != was.com_height
+        || h.inertia != was.inertia;
     let wheels = h.steer != was.steer
         || h.brake != was.brake
         || h.brake_bias != was.brake_bias
@@ -750,22 +1060,46 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>) {
         || h.drive_grip_front != was.drive_grip_front
         || h.drive_grip_rear != was.drive_grip_rear
         || h.grip_front != was.grip_front
-        || h.grip_rear != was.grip_rear;
+        || h.grip_rear != was.grip_rear
+        || h.traction_bias != was.traction_bias
+        || h.low_speed_traction_loss != was.low_speed_traction_loss
+        || h.abs_bias != was.abs_bias
+        || h.wheel_mass != was.wheel_mass;
     let suspension = h.bump_front != was.bump_front
         || h.bump_rear != was.bump_rear
         || h.rebound_front != was.rebound_front
         || h.rebound_rear != was.rebound_rear
-        || h.spring_a != was.spring_a
-        || h.spring_b != was.spring_b;
+        || h.spring_a_front != was.spring_a_front
+        || h.spring_a_rear != was.spring_a_rear
+        || h.spring_b_front != was.spring_b_front
+        || h.spring_b_rear != was.spring_b_rear
+        || h.travel_up_front != was.travel_up_front
+        || h.travel_up_rear != was.travel_up_rear
+        || h.travel_down_front != was.travel_down_front
+        || h.travel_down_rear != was.travel_down_rear;
     let downforce = h.downforce_front != was.downforce_front || h.downforce_rear != was.downforce_rear;
+    let drivetrain = h.shift_up_delay != was.shift_up_delay || h.shift_down_delay != was.shift_down_delay;
+    let damage = h.damage != was.damage;
     if let Some(ch) = c.chassis
-        && own.mass > 0.0
         && chassis
     {
-        wr(ch + 0x08, own.mass * h.mass);
+        if own.mass > 0.0 {
+            wr(ch + 0x08, own.mass * h.mass);
+        }
         // The air drag the chassis was built with.
         if own.drag > 0.0 {
             wr(ch + 0x0c, own.drag * h.drag);
+        }
+        // Centre of mass: longitudinal offset (+0x24) and height (+0x28), metres; the lateral is 0.
+        if own.com[0] != 0.0 || own.com[1] != 0.0 || h.com_long.is_some() || h.com_height.is_some() {
+            wr(ch + 0x24, h.com_long.map_or(own.com[0], |v| v / 100.0));
+            wr(ch + 0x28, h.com_height.map_or(own.com[1], |v| v / 100.0));
+        }
+        // Inertia multipliers (+0x30, +0x34, +0x38).
+        if own.inertia.iter().any(|&v| v != 0.0) || h.inertia.iter().any(Option::is_some) {
+            for (i, at) in [0x30u64, 0x34, 0x38].into_iter().enumerate() {
+                wr(ch + at, h.inertia[i].unwrap_or(own.inertia[i]));
+            }
         }
     }
     if let Some(w) = c.wheels
@@ -805,6 +1139,20 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>) {
         wr(w + 0xb4, own.brake * h.brake);
         wr(w + 0xb8, h.brake_bias.unwrap_or(own.brake_bias).clamp(0.0, 1.0));
         wr(w + 0xcc, own.handbrake * h.handbrake);
+        // Front traction share (+0x100), low-speed traction loss (+0x108), ABS front share (+0xdc), wheel
+        // mass (+0x188).
+        if own.traction_bias > 0.0 || h.traction_bias.is_some() {
+            wr(w + 0x100, h.traction_bias.unwrap_or(own.traction_bias).clamp(0.0, 1.0));
+        }
+        if own.low_speed_traction_loss > 0.0 || h.low_speed_traction_loss.is_some() {
+            wr(w + 0x108, h.low_speed_traction_loss.unwrap_or(own.low_speed_traction_loss).clamp(0.0, 5.0));
+        }
+        if own.abs_bias > 0.0 || h.abs_bias.is_some() {
+            wr(w + 0xdc, h.abs_bias.unwrap_or(own.abs_bias).clamp(0.0, 1.0));
+        }
+        if own.wheel_mass > 0.0 || h.wheel_mass.is_some() {
+            wr(w + 0x188, h.wheel_mass.unwrap_or(own.wheel_mass).clamp(1.0, 500.0));
+        }
         if let Some(tyres) = rd::<u64>(w + 0x1f8).filter(|&t| t > 0x10000) {
             for (i, (peak, sliding)) in own.tyres.iter().enumerate() {
                 // One table entry an axle, the front first: each takes its own multiplier.
@@ -824,16 +1172,45 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>) {
             let at = axles + i as u64 * 0xf0;
             // The first axle is the front one; the rest take the rear's numbers. Bump (+0x08) and rebound
             // (+0x0c) damping are separate channels, each with its own per-axle multiplier.
-            let (bump, rebound) = if i == 0 {
-                (h.bump_front, h.rebound_front)
+            let (bump, rebound, spring_a, spring_b) = if i == 0 {
+                (h.bump_front, h.rebound_front, h.spring_a_front, h.spring_b_front)
             } else {
-                (h.bump_rear, h.rebound_rear)
+                (h.bump_rear, h.rebound_rear, h.spring_a_rear, h.spring_b_rear)
             };
             wr(at + 0x08, a[0] * bump);
             wr(at + 0x0c, a[1] * rebound);
             // +0xb4 and +0xb8 are the two vertical spring terms the force solver (0x1e9d80) reads.
-            wr(at + 0xb4, a[5] * h.spring_a);
-            wr(at + 0xb8, a[6] * h.spring_b);
+            wr(at + 0xb4, a[5] * spring_a);
+            wr(at + 0xb8, a[6] * spring_b);
+            // Suspension travel limits: upper (+0x8c) and lower (+0x90), metres.
+            let (up, down) = if i == 0 {
+                (h.travel_up_front, h.travel_down_front)
+            } else {
+                (h.travel_up_rear, h.travel_down_rear)
+            };
+            wr(at + 0x8c, up.map_or(a[2], |v| v / 100.0));
+            wr(at + 0x90, down.map_or(a[3], |v| v / 100.0));
+        }
+    }
+    if let Some(dt) = c.drivetrain
+        && drivetrain
+    {
+        // Upshift (+0x84) and downshift (+0x88) delay, seconds.
+        if own.shift_up_delay > 0.0 || h.shift_up_delay.is_some() {
+            wr(dt + 0x84, h.shift_up_delay.map_or(own.shift_up_delay, |v| v / 1000.0));
+        }
+        if own.shift_down_delay > 0.0 || h.shift_down_delay.is_some() {
+            wr(dt + 0x88, h.shift_down_delay.map_or(own.shift_down_delay, |v| v / 1000.0));
+        }
+    }
+    if let Some(d) = c.damage
+        && damage
+    {
+        // Damage multipliers: collision (+0x08), deformation (+0x10), engine (+0x14), weapon (+0x0c).
+        for (i, at) in [0x08u64, 0x10, 0x14, 0x0c].into_iter().enumerate() {
+            if own.damage[i] > 0.0 || h.damage[i].is_some() {
+                wr(d + at, h.damage[i].unwrap_or(own.damage[i]));
+            }
         }
     }
     if let Some(d) = c.downforce
@@ -879,12 +1256,18 @@ fn resetup(veh: u64) {
 fn read_stage(v: Entity) -> bool {
     let mut guard = CAR.lock().unwrap_or_else(|e| e.into_inner());
     if guard.as_ref().is_none_or(|c| c.vehicle != v) {
+        super::forget_readable_pages();
         *guard = Some(Car::new(v));
+        READY.store(false, Ordering::Relaxed);
+        FAILED.store(false, Ordering::Relaxed);
         return false;
     }
     // The script handle can be handed to another vehicle: the cached object would then be a stale one.
     if guard.as_ref().is_some_and(|c| c.stage == Stage::Ready && c.id != 0 && rd::<u32>(c.ptr + 0x9c) != Some(c.id)) {
+        super::forget_readable_pages();
         *guard = Some(Car::new(v));
+        READY.store(false, Ordering::Relaxed);
+        FAILED.store(false, Ordering::Relaxed);
         return false;
     }
     let Some(car) = guard.as_mut() else { return false };
@@ -910,22 +1293,52 @@ fn read_stage(v: Entity) -> bool {
             let ptr = car.ptr;
             match read_own(&car.comps) {
                 Some(own) => {
-                    tracing::info!(vehicle = format!("{ptr:#x}"), mass = own.mass, steer = own.steer, drive_bias = own.drive_bias, awd = ?own.awd, drive_grip = ?own.drive_grip, brake = own.brake, brake_bias = own.brake_bias, tyres = own.tyres.len(), axles = own.axles.len(), "horizon handling: the car's own values");
+                    let up = |i: usize| own.axles.get(i).map_or(0.0, |a| a[2] * 100.0);
+                    let down = |i: usize| own.axles.get(i).map_or(0.0, |a| a[3] * 100.0);
+                    let (gears, ratios, shift_rpm) = gear_stock(&own);
+                    tracing::info!(vehicle = format!("{ptr:#x}"), mass = own.mass, steer = own.steer, drive_bias = own.drive_bias, awd = ?own.awd, drive_grip = ?own.drive_grip, brake = own.brake, brake_bias = own.brake_bias, final_drive = own.final_drive, tyre_radius = own.tyre_radius, rim_radius = own.rim_radius, tyre_width = ?[own.tyre_width_front, own.tyre_width_rear], traction_bias = own.traction_bias, abs_bias = own.abs_bias, wheel_mass = own.wheel_mass, com = ?own.com, inertia = ?own.inertia, shift = ?[own.shift_up_delay, own.shift_down_delay], gears = own.gears, forward = gears, ratios = ?own.ratios, damage = ?own.damage, tyres = own.tyres.len(), axles = own.axles.len(), "horizon handling: the car's own values");
                     *STOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Stock {
                         steer_deg: own.steer.to_degrees(),
                         brake_bias: own.brake_bias,
                         drive_bias: own.drive_bias,
                         mass_kg: own.mass,
+                        gears,
+                        ratios,
+                        shift_rpm,
+                        shift_top: own.max_rpm,
                         front_drive: [own.awd[2], own.awd[3], own.awd[4], own.awd[5]],
                         drive_grip: own.drive_grip,
+                        final_drive: own.final_drive,
+                        tyre_radius: own.tyre_radius,
+                        tyre_radius_stock: own.tyre_radius,
+                        rim_radius: own.rim_radius,
+                        tyre_width_front: own.tyre_width_front,
+                        tyre_width_rear: own.tyre_width_rear,
+                        traction_bias: own.traction_bias,
+                        abs_bias: own.abs_bias,
+                        low_speed_traction_loss: own.low_speed_traction_loss,
+                        wheel_mass_kg: own.wheel_mass,
+                        travel_up_cm: [up(0), up(1)],
+                        travel_down_cm: [down(0), down(1)],
+                        com_long_cm: own.com[0] * 100.0,
+                        com_height_cm: own.com[1] * 100.0,
+                        inertia: own.inertia,
+                        shift_up_ms: own.shift_up_delay * 1000.0,
+                        shift_down_ms: own.shift_down_delay * 1000.0,
+                        damage: own.damage,
                         ..Stock::default()
                     });
                     car.own = own;
+                    car.stock_at = Some(Instant::now());
+                    FAILED.store(false, Ordering::Relaxed);
                 }
                 None => {
                     tracing::info!(vehicle = format!("{ptr:#x}"), chassis = car.comps.chassis.is_some(), wheels = car.comps.wheels.is_some(), suspension = car.comps.suspension.is_some(), downforce = car.comps.downforce.is_some(), "horizon handling: components not all found; off for this car");
                     *STOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     car.ptr = 0;
+                    car.stock_at = None;
+                    READY.store(false, Ordering::Relaxed);
+                    FAILED.store(true, Ordering::Relaxed);
                 }
             }
             car.stage = Stage::Ready;
@@ -950,9 +1363,13 @@ pub(super) fn tick(v: Entity) {
             if ptr != 0 {
                 resetup(ptr);
                 c.set_up_at = Some(Instant::now());
+                // The wheels are on the new suspension now: seat the car on the ground again so its
+                // body and wheels match before the next tick.
+                let _ = super::call(super::SET_VEHICLE_ON_GROUND_PROPERLY, &[v.0[0], v.0[1], 0, 0, 0]);
                 // The game's own set-up may write the model's values back over the components the tune is
                 // in, or replace the components themselves: the table is read again before anything is
                 // written, so the tune never goes into copies the game has freed or put aside.
+                super::forget_readable_pages();
                 let (fresh, slot_list) = comps(ptr);
                 c.comps = fresh;
                 c.slots = slot_list;
@@ -992,44 +1409,96 @@ pub(super) fn tick(v: Entity) {
         c.ptr != 0 && !c.watch.is_empty() && c.watch.iter().any(|&(at, comp)| rd::<u64>(at) != Some(comp))
     });
     if replaced {
+        let pending = REBIND_PENDING.load(Ordering::Relaxed);
         // Once a second at most: were the game to replace them every look, the tune would be cloned again
-        // and again for nothing.
+        // and again for nothing. A height item's replacement is an edit and is handled at once.
         let mut at = REPLACED_AT.lock().unwrap_or_else(|e| e.into_inner());
-        if at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+        if pending || at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             *at = Some(Instant::now());
+            if pending {
+                REBIND_PENDING.store(false, Ordering::Relaxed);
+            }
             tracing::info!("horizon handling: the car's components were replaced; the tune is put on again");
             if let Some(c) = car.as_mut() {
+                super::forget_readable_pages();
                 let (comps, slot_list) = comps(c.ptr);
                 c.comps = comps;
                 c.watch = watch(&slot_list);
                 c.slots = slot_list;
                 c.owned.clear();
                 c.applied = None;
+                // The components the game just put in carry its own changes (a height item's modifiers):
+                // read the car's own values again so the tune is written over those, not over the old ones.
+                if let Some(mut fresh) = read_own(&c.comps) {
+                    // Keep what the transmission object gave once it was seen; before that the drivetrain
+                    // component's ratios read with the fresh components are the better ones.
+                    if c.own.gearbox != 0 {
+                        fresh.gearbox = c.own.gearbox;
+                        fresh.gears = c.own.gears;
+                        fresh.ratios = c.own.ratios.clone();
+                        fresh.ups = c.own.ups.clone();
+                        fresh.max_rpm = c.own.max_rpm;
+                    }
+                    c.own = fresh;
+                }
                 // A rebuild right after the wheels were set up is the set-up's own echo (the game re-copies
                 // the model's values when it rebuilds): the tune goes back in, and no second set-up is asked
                 // for, or the car would rebuild itself every `RESETUP_AFTER` — half a second — frame after
                 // frame (2026-12-23). A rebuild later than that is an edit's doing (a part put on, an
                 // upgrade), and there the wheels really are on the components just replaced: one set-up.
-                if !c.set_up_at.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
+                // A height item's rebuild is always an edit: its wheels must be bound to the new raise.
+                if pending || !c.set_up_at.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
                     c.resetup_for = None;
+                    c.rebind = true;
                 }
             }
         }
         return;
     }
     let Some(car) = car.as_mut().filter(|c| c.ptr != 0) else { return };
+    publish_tyre_radius(car.comps.wheels);
     probe_gearbox(car.ptr);
     let relearned = learn_gearbox(car);
+    // The full menu waits for the own values, and for the gearbox tables when the game exposes them.
+    if car.stock_at.is_some()
+        && (car.own.gearbox != 0 || car.stock_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(1500)))
+    {
+        READY.store(true, Ordering::Relaxed);
+    }
+    if let Some(dt) = car.comps.drivetrain
+        && car.own.gearbox > 0x10000
+        && rd::<u64>(car.own.gearbox) == Some(car.ptr)
+    {
+        let settings = rd::<u64>(car.own.gearbox + 0x08);
+        if settings != Some(dt)
+            && settings
+                .and_then(|s| rd::<u64>(s))
+                .and_then(|vt| vt.checked_sub(base()))
+                .is_some_and(|rva| rva as usize == VT_DRIVETRAIN)
+        {
+            wr_ptr(car.own.gearbox + 0x08, dt);
+        }
+    }
     if car.applied == Some(want) {
         // The transmission object was rebuilt: put the gearbox tune on the new tables.
         if relearned {
             write_gearbox(car.ptr, &car.own, &want, None);
+        }
+        if car.rebind {
+            car.resetup_at = Some(Instant::now() + RESETUP_AFTER);
+            car.resetup_for = Some(want);
+            car.rebind = false;
         }
         return;
     }
     // Stock asked of a car never edited: nothing to do.
     if car.applied.is_none() && want == STOCK {
         car.applied = Some(want);
+        if car.rebind {
+            car.resetup_at = Some(Instant::now() + RESETUP_AFTER);
+            car.resetup_for = Some(want);
+            car.rebind = false;
+        }
         return;
     }
     // The table is the one read when the car was entered (no game call at every step of a slider): the
@@ -1038,6 +1507,7 @@ pub(super) fn tick(v: Entity) {
     // The components are made the car's own once (a clone each), and every step of a slider then writes
     // straight into them: the clone is skipped on the steps after the first.
     let mut made_own = false;
+    let old_dt = car.comps.drivetrain;
     for i in 0..car.slots.len() {
         let (at, comp) = car.slots[i];
         let Some(rva) = kind(comp) else { continue };
@@ -1055,6 +1525,8 @@ pub(super) fn tick(v: Entity) {
             VT_WHEELS => car.comps.wheels = Some(owned),
             VT_SUSPENSION => car.comps.suspension = Some(owned),
             VT_DOWNFORCE => car.comps.downforce = Some(owned),
+            VT_DRIVETRAIN => car.comps.drivetrain = Some(owned),
+            VT_DAMAGE => car.comps.damage = Some(owned),
             _ => {}
         }
     }
@@ -1063,6 +1535,17 @@ pub(super) fn tick(v: Entity) {
     if made_own {
         car.watch = watch(&car.slots);
     }
+    // The transmission object keeps the drivetrain component it was built with: when the tune's copy
+    // replaces it, point the object at the copy so the shift delays are read from the one written.
+    if let Some(dt) = car.comps.drivetrain
+        && car.comps.drivetrain != old_dt
+        && let Some(old) = old_dt
+        && car.own.gearbox > 0x10000
+        && rd::<u64>(car.own.gearbox) == Some(car.ptr)
+        && rd::<u64>(car.own.gearbox + 0x08) == Some(old)
+    {
+        wr_ptr(car.own.gearbox + 0x08, dt);
+    }
     write(&car.comps, &car.own, &want, car.applied);
     write_gearbox(car.ptr, &car.own, &want, car.applied);
     // The wheels are set up again only for what they cache (the tyres, the suspension, the drive shares):
@@ -1070,10 +1553,12 @@ pub(super) fn tick(v: Entity) {
     // read live and costs no frame at all. And only once for a given tune: putting the same values back
     // after the game has rebuilt the components asks for no set-up again, or the car would rebuild itself
     // about once a second, frame after frame (2026-12-22).
-    let wheels = car.applied.is_none_or(|was| needs_resetup(was, want)) && car.resetup_for != Some(want);
+    let wheels = car.rebind
+        || (car.applied.is_none_or(|was| needs_resetup(was, want)) && car.resetup_for != Some(want));
     if wheels {
         car.resetup_at = Some(Instant::now() + RESETUP_AFTER);
         car.resetup_for = Some(want);
+        car.rebind = false;
     }
     car.applied = Some(want);
     let mut logged = WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1106,6 +1591,12 @@ fn needs_resetup(a: Handling, b: Handling) -> bool {
         h.ratios = [1.0; 8];
         h.shift_rpm = [0.0; 8];
         h.final_drive = 1.0;
+        h.com_long = None;
+        h.com_height = None;
+        h.inertia = [None; 3];
+        h.shift_up_delay = None;
+        h.shift_down_delay = None;
+        h.damage = [None; 4];
         h
     };
     live(a) != live(b)

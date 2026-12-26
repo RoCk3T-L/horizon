@@ -16,6 +16,7 @@
 //! call goes through a guard with an exception handler of its own: a fault in
 //! the game's code stops the menu's work with a log line.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -379,28 +380,53 @@ fn writable(at: u64, len: usize) -> bool {
     true
 }
 
+thread_local! {
+    /// Pages this thread already found readable: `VirtualQuery` is slow in this process (tens of ms when it
+    /// stalls), and the tick paths read a few fields of the same car every look. Cleared when the car or its
+    /// parts are replaced (`forget_readable_pages`), so nothing stale is trusted across a rebuild.
+    static READABLE_PAGES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Forgets the pages known readable on this thread: a car change or a rebuild of its parts.
+pub(super) fn forget_readable_pages() {
+    READABLE_PAGES.with(|pages| pages.borrow_mut().clear());
+}
+
+fn query_readable(page: u64) -> bool {
+    // SAFETY: a plain struct, all zero is valid.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a query about an address; `info` is ours.
+    let got = unsafe {
+        VirtualQuery(
+            page as *const _,
+            &mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    got != 0
+        && info.State == MEM_COMMIT
+        && info.Protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
+        && (info.Protect & 0xee) != 0
+}
+
 fn readable(at: u64, len: usize) -> bool {
     if at < 0x10000 || at.checked_add(len as u64).is_none() {
         return false;
     }
     let mut page = at & !0xfff;
     while page < at + len as u64 {
-        // SAFETY: a plain struct, all zero is valid.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: a query about an address; `info` is ours.
-        let got = unsafe {
-            VirtualQuery(
-                page as *const _,
-                &mut info,
-                size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
-        };
-        if got == 0
-            || info.State != MEM_COMMIT
-            || info.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0
-            || info.Protect & 0xee == 0
-        {
-            return false;
+        let known = READABLE_PAGES.with(|pages| pages.borrow().contains(&page));
+        if !known {
+            if !query_readable(page) {
+                return false;
+            }
+            READABLE_PAGES.with(|pages| {
+                let mut pages = pages.borrow_mut();
+                if pages.len() >= 512 {
+                    pages.clear();
+                }
+                pages.push(page);
+            });
         }
         page += 0x1000;
     }
@@ -572,6 +598,8 @@ static BASE_TOP: Mutex<Option<(Entity, f32)>> = Mutex::new(None);
 static BASE_TOP_BITS: AtomicU32 = AtomicU32::new(0);
 /// The player's vehicle's model key (`GET_ENTITY_MODEL`), read with its top speed.
 static MODEL: AtomicU64 = AtomicU64::new(0);
+/// Whether the player sits in a vehicle, as the last idle look saw it.
+static IN_CAR: AtomicBool = AtomicBool::new(false);
 
 /// Sets the tune (applied at the next idle look to the vehicle the player sits in, and to each later one).
 pub fn set_tune(t: Tune) {
@@ -589,6 +617,11 @@ pub fn vehicle_model() -> Option<u64> {
         return None;
     }
     Some(MODEL.load(Ordering::Relaxed)).filter(|&m| m != 0)
+}
+
+/// Whether the player sits in a vehicle (as the idle look last saw).
+pub fn in_vehicle() -> bool {
+    IN_CAR.load(Ordering::Relaxed)
 }
 
 /// The player's vehicle's own top speed (m/s, as the game estimates it before any tune), while it sits in one.
@@ -781,6 +814,8 @@ fn settled(v: Entity, now: Instant) -> bool {
     match *entered {
         Some((car, at)) if car == v => now.duration_since(at) >= SETTLE,
         _ => {
+            // A different car (or the first look after getting in): the menu waits for its values again.
+            handling::leave();
             *entered = Some((v, now));
             false
         }
@@ -831,11 +866,14 @@ fn idle_look() {
         *last = Some(now);
     }
     let Ok(Some(v)) = my_vehicle() else {
+        IN_CAR.store(false, Ordering::Relaxed);
+        handling::leave();
         *ENTERED.lock().unwrap_or_else(|e| e.into_inner()) = None;
         carvol::tick(None);
         smoke::tick(None, None);
         return;
     };
+    IN_CAR.store(true, Ordering::Relaxed);
     TICK.fetch_add(1, Ordering::Relaxed);
     if let Ok(r) = call(GET_ENTITY_SPEED, &[v.0[0], v.0[1]]) {
         DRIVE_CARS.fetch_add(1, Ordering::Relaxed);

@@ -35,7 +35,7 @@ pub struct Setup {
     /// Handling (experimental): multipliers of the car's own and set values.
     pub h: Handling,
     /// Stance: the game's part picked per kind (`stance::KINDS`), none stock.
-    pub stance: [Option<u32>; 8],
+    pub stance: [Option<u32>; 9],
     /// Free stance (camber, track).
     pub wheels: Wheels,
     /// dB added to the car's sounds.
@@ -48,7 +48,7 @@ pub struct Setup {
 
 pub use crate::bench_route::wheels::Stance as Wheels;
 
-pub const STOCK: Setup = Setup { hp: None, mult: 1.0, top_add: 0, h: handling::STOCK, stance: [None; 8], wheels: crate::bench_route::wheels::STOCK, volume: 0.0, engine: None, cam: 0 };
+pub const STOCK: Setup = Setup { hp: None, mult: 1.0, top_add: 0, h: handling::STOCK, stance: [None; 9], wheels: crate::bench_route::wheels::STOCK, volume: 0.0, engine: None, cam: 0 };
 
 struct State {
     setup: Setup,
@@ -69,9 +69,16 @@ struct State {
 const SAVE_AFTER: Duration = Duration::from_millis(350);
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// A stance set migrated from the old merged height slot, waiting for the car to be known.
+static PENDING_MIGRATED: Mutex<Option<[Option<u32>; 9]>> = Mutex::new(None);
 /// The stock horsepower once it settled (bits; 0: not yet), published so the menu can read it without
 /// taking the look's locks.
 static KEPT_HP: AtomicU32 = AtomicU32::new(0);
+
+fn take_migrated_stance() -> Option<[Option<u32>; 9]> {
+    let mut pending = PENDING_MIGRATED.lock().unwrap_or_else(|e| e.into_inner());
+    crate::bench_route::stance::take_migrated().or_else(|| pending.take())
+}
 
 fn path() -> Option<std::path::PathBuf> {
     if let Some(dir) = std::env::var_os("LARP_DATA_DIR").filter(|d| !d.is_empty()) {
@@ -133,8 +140,21 @@ fn load() -> State {
                                 h.bump_rear = x;
                                 h.rebound_rear = x;
                             }
-                            "spa" => h.spring_a = opt(v).unwrap_or(1.0),
-                            "spb" => h.spring_b = opt(v).unwrap_or(1.0),
+                            "spaf" => h.spring_a_front = opt(v).unwrap_or(1.0),
+                            "spar" => h.spring_a_rear = opt(v).unwrap_or(1.0),
+                            "spbf" => h.spring_b_front = opt(v).unwrap_or(1.0),
+                            "spbr" => h.spring_b_rear = opt(v).unwrap_or(1.0),
+                            // An older save: one multiplier for both axles.
+                            "spa" => {
+                                let x = opt(v).unwrap_or(1.0);
+                                h.spring_a_front = x;
+                                h.spring_a_rear = x;
+                            }
+                            "spb" => {
+                                let x = opt(v).unwrap_or(1.0);
+                                h.spring_b_front = x;
+                                h.spring_b_rear = x;
+                            }
                             // An older save: one multiplier for both axles; the bias keys are dropped.
                             "damping" => {
                                 let x = opt(v).unwrap_or(1.0);
@@ -176,6 +196,20 @@ fn load() -> State {
                             "camr" => setup.wheels.camber_rear = opt(v).unwrap_or(0.0),
                             "trkf" => setup.wheels.track_front = opt(v).unwrap_or(0.0),
                             "trkr" => setup.wheels.track_rear = opt(v).unwrap_or(0.0),
+                            "trb" => h.traction_bias = opt(v),
+                            "lst" => h.low_speed_traction_loss = opt(v),
+                            "absb" => h.abs_bias = opt(v),
+                            "tuf" => h.travel_up_front = opt(v),
+                            "tur" => h.travel_up_rear = opt(v),
+                            "tdf" => h.travel_down_front = opt(v),
+                            "tdr" => h.travel_down_rear = opt(v),
+                            "coml" => h.com_long = opt(v),
+                            "comh" => h.com_height = opt(v),
+                            "ix" => h.inertia[0] = opt(v),
+                            "iy" => h.inertia[1] = opt(v),
+                            "iz" => h.inertia[2] = opt(v),
+                            "sup" => h.shift_up_delay = opt(v),
+                            "sdn" => h.shift_down_delay = opt(v),
                             "vol" => setup.volume = opt(v).unwrap_or(0.0),
                             "cam" => setup.cam = v.parse().unwrap_or(0).min(5),
                             "engine" => setup.engine = u32::from_str_radix(v.trim_start_matches("0x"), 16).ok(),
@@ -214,10 +248,10 @@ fn write(st: &State) {
         let hp = s.hp.map_or("-".to_owned(), |h| format!("{h:.0}"));
         let h = &s.h;
         let mut extra = format!(
-            " gripf={:.2} gripr={:.2} steer={:.2} brake={:.2} handbrake={:.2} bmpf={:.2} bmpr={:.2} rbnf={:.2} rbnr={:.2} spa={:.2} spb={:.2} mass={:.2} dff={:.2} dfr={:.2} drag={:.2} final={:.2}",
+            " gripf={:.2} gripr={:.2} steer={:.2} brake={:.2} handbrake={:.2} bmpf={:.2} bmpr={:.2} rbnf={:.2} rbnr={:.2} spaf={:.2} spar={:.2} spbf={:.2} spbr={:.2} mass={:.2} dff={:.2} dfr={:.2} drag={:.2} final={:.2}",
             h.grip_front, h.grip_rear, h.steer, h.brake, h.handbrake, h.bump_front, h.bump_rear,
-            h.rebound_front, h.rebound_rear, h.spring_a, h.spring_b,
-            h.mass, h.downforce_front, h.downforce_rear, h.drag, h.final_drive
+            h.rebound_front, h.rebound_rear, h.spring_a_front, h.spring_a_rear, h.spring_b_front,
+            h.spring_b_rear, h.mass, h.downforce_front, h.downforce_rear, h.drag, h.final_drive
         );
         for (i, k) in h.ratios.iter().enumerate() {
             if (k - 1.0).abs() > 1e-3 {
@@ -247,6 +281,44 @@ fn write(st: &State) {
         }
         if (h.drive_grip_rear - 1.0).abs() > 1e-3 {
             extra += &format!(" dgr={:.2}", h.drive_grip_rear);
+        }
+        if let Some(v) = h.traction_bias {
+            extra += &format!(" trb={v:.3}");
+        }
+        if let Some(v) = h.low_speed_traction_loss {
+            extra += &format!(" lst={v:.3}");
+        }
+        if let Some(v) = h.abs_bias {
+            extra += &format!(" absb={v:.3}");
+        }
+        if let Some(v) = h.travel_up_front {
+            extra += &format!(" tuf={v:.1}");
+        }
+        if let Some(v) = h.travel_up_rear {
+            extra += &format!(" tur={v:.1}");
+        }
+        if let Some(v) = h.travel_down_front {
+            extra += &format!(" tdf={v:.1}");
+        }
+        if let Some(v) = h.travel_down_rear {
+            extra += &format!(" tdr={v:.1}");
+        }
+        if let Some(v) = h.com_long {
+            extra += &format!(" coml={v:.1}");
+        }
+        if let Some(v) = h.com_height {
+            extra += &format!(" comh={v:.1}");
+        }
+        for (k, v) in [("ix", h.inertia[0]), ("iy", h.inertia[1]), ("iz", h.inertia[2])] {
+            if let Some(v) = v {
+                extra += &format!(" {k}={v:.3}");
+            }
+        }
+        if let Some(v) = h.shift_up_delay {
+            extra += &format!(" sup={v:.0}");
+        }
+        if let Some(v) = h.shift_down_delay {
+            extra += &format!(" sdn={v:.0}");
         }
         let wh = &s.wheels;
         extra += &format!(
@@ -395,6 +467,7 @@ pub fn tick() {
     // The stock reading settles over the first looks in a car.
     let _ = stock_hp();
     let car = game::vehicle_model();
+    let migrated = take_migrated_stance();
     with(|st| {
         // The tunes go to disk once the edits have settled.
         if st.dirty && st.dirty_at.is_some_and(|at| at.elapsed() >= SAVE_AFTER) {
@@ -404,6 +477,17 @@ pub fn tick() {
             // The stock reading may come after the car did: the multiplier follows it.
             if car.is_some() && st.setup.hp.is_some() {
                 push(st);
+            }
+            if let Some(stance) = migrated {
+                if let Some(model) = car {
+                    st.setup.stance = stance;
+                    st.saved.insert(model, st.setup);
+                    st.dirty = true;
+                    st.dirty_at = Some(Instant::now());
+                    push(st);
+                } else {
+                    *PENDING_MIGRATED.lock().unwrap_or_else(|e| e.into_inner()) = Some(stance);
+                }
             }
             return;
         }
@@ -428,6 +512,12 @@ pub fn tick() {
             }
             _ => STOCK,
         };
+        if let Some(stance) = migrated {
+            st.setup.stance = stance;
+            st.saved.insert(model, st.setup);
+            st.dirty = true;
+            st.dirty_at = Some(Instant::now());
+        }
         push(st);
     });
 }
@@ -540,13 +630,16 @@ pub enum HRow {
     FrontAxle,
     DriveGripFront,
     DriveGripRear,
-    Height,
+    HeightFront,
+    HeightRear,
     BumpFront,
     BumpRear,
     ReboundFront,
     ReboundRear,
-    SpringA,
-    SpringB,
+    SpringAFront,
+    SpringARear,
+    SpringBFront,
+    SpringBRear,
     Mass,
     DownforceFront,
     DownforceRear,
@@ -554,14 +647,46 @@ pub enum HRow {
     FinalDrive,
     /// A forward gear's ratio multiplier: 0 is the first gear.
     Gear(usize),
+    TractionBias,
+    LowSpeedTraction,
+    TravelUpFront,
+    TravelUpRear,
+    TravelDownFront,
+    TravelDownRear,
+    ComLong,
+    ComHeight,
+    AbsBias,
+    ShiftUp,
+    ShiftDown,
+    InertiaX,
+    InertiaY,
+    InertiaZ,
 }
 
 impl HRow {
     pub fn label(self) -> String {
         let t = lang::t();
         match self {
-            HRow::GripFront => t.h_grip_front.to_owned(),
-            HRow::GripRear => t.h_grip_rear.to_owned(),
+            HRow::GripFront
+            | HRow::DriveGripFront
+            | HRow::BumpFront
+            | HRow::ReboundFront
+            | HRow::SpringAFront
+            | HRow::SpringBFront
+            | HRow::DownforceFront
+            | HRow::TravelUpFront
+            | HRow::TravelDownFront
+            | HRow::HeightFront => t.sub_front.to_owned(),
+            HRow::GripRear
+            | HRow::DriveGripRear
+            | HRow::BumpRear
+            | HRow::ReboundRear
+            | HRow::SpringARear
+            | HRow::SpringBRear
+            | HRow::DownforceRear
+            | HRow::TravelUpRear
+            | HRow::TravelDownRear
+            | HRow::HeightRear => t.sub_rear.to_owned(),
             HRow::Steer => t.h_steer.to_owned(),
             HRow::Brake => t.h_brake.to_owned(),
             HRow::BrakeBias => t.h_brake_bias.to_owned(),
@@ -572,21 +697,20 @@ impl HRow {
             HRow::FrontPreload => t.h_front_preload.to_owned(),
             HRow::FrontLock => t.h_front_lock.to_owned(),
             HRow::FrontAxle => t.h_front_axle.to_owned(),
-            HRow::DriveGripFront => t.h_drive_grip_front.to_owned(),
-            HRow::DriveGripRear => t.h_drive_grip_rear.to_owned(),
-            HRow::Height => t.h_height.to_owned(),
-            HRow::BumpFront => t.h_bump_front.to_owned(),
-            HRow::BumpRear => t.h_bump_rear.to_owned(),
-            HRow::ReboundFront => t.h_rebound_front.to_owned(),
-            HRow::ReboundRear => t.h_rebound_rear.to_owned(),
-            HRow::SpringA => t.h_spring_a.to_owned(),
-            HRow::SpringB => t.h_spring_b.to_owned(),
             HRow::Mass => t.h_mass.to_owned(),
-            HRow::DownforceFront => t.h_downforce_front.to_owned(),
-            HRow::DownforceRear => t.h_downforce_rear.to_owned(),
             HRow::Drag => t.h_drag.to_owned(),
             HRow::FinalDrive => t.h_final_drive.to_owned(),
             HRow::Gear(i) => fill(t.h_gear, &[&(i + 1).to_string()]),
+            HRow::TractionBias => t.h_traction_bias.to_owned(),
+            HRow::LowSpeedTraction => t.h_low_speed_traction.to_owned(),
+            HRow::ComLong => t.h_com_long.to_owned(),
+            HRow::ComHeight => t.h_com_height.to_owned(),
+            HRow::AbsBias => t.h_abs_bias.to_owned(),
+            HRow::ShiftUp => t.h_shift_up.to_owned(),
+            HRow::ShiftDown => t.h_shift_down.to_owned(),
+            HRow::InertiaX => t.h_inertia_x.to_owned(),
+            HRow::InertiaY => t.h_inertia_y.to_owned(),
+            HRow::InertiaZ => t.h_inertia_z.to_owned(),
         }
     }
 }
@@ -630,16 +754,22 @@ pub fn step_handling(row: HRow, up: bool) {
             HRow::FrontAxle => step_abs(&mut h.front_drive[3], own.front_drive[3], up, 0.05, 0.0, 1.0),
             HRow::DriveGripFront => step_mult(&mut h.drive_grip_front, up, 0.1, 0.0, 3.0),
             HRow::DriveGripRear => step_mult(&mut h.drive_grip_rear, up, 0.1, 0.0, 3.0),
-            HRow::Height => {
-                let kind = crate::bench_route::stance::SUSPENSION;
+            HRow::HeightFront => {
+                let kind = crate::bench_route::stance::HEIGHT_FRONT;
+                stance[kind] = crate::bench_route::stance::step(kind, stance[kind], up);
+            }
+            HRow::HeightRear => {
+                let kind = crate::bench_route::stance::HEIGHT_REAR;
                 stance[kind] = crate::bench_route::stance::step(kind, stance[kind], up);
             }
             HRow::BumpFront => step_mult(&mut h.bump_front, up, 0.1, 0.1, 10.0),
             HRow::BumpRear => step_mult(&mut h.bump_rear, up, 0.1, 0.1, 10.0),
             HRow::ReboundFront => step_mult(&mut h.rebound_front, up, 0.1, 0.1, 10.0),
             HRow::ReboundRear => step_mult(&mut h.rebound_rear, up, 0.1, 0.1, 10.0),
-            HRow::SpringA => step_mult(&mut h.spring_a, up, 0.1, 0.0, 10.0),
-            HRow::SpringB => step_mult(&mut h.spring_b, up, 0.1, 0.0, 10.0),
+            HRow::SpringAFront => step_mult(&mut h.spring_a_front, up, 0.1, 0.0, 10.0),
+            HRow::SpringARear => step_mult(&mut h.spring_a_rear, up, 0.1, 0.0, 10.0),
+            HRow::SpringBFront => step_mult(&mut h.spring_b_front, up, 0.1, 0.0, 10.0),
+            HRow::SpringBRear => step_mult(&mut h.spring_b_rear, up, 0.1, 0.0, 10.0),
             HRow::Mass => step_mult(&mut h.mass, up, 0.05, 0.5, 2.0),
             HRow::DownforceFront => step_mult(&mut h.downforce_front, up, 0.1, 0.0, 5.0),
             HRow::DownforceRear => step_mult(&mut h.downforce_rear, up, 0.1, 0.0, 5.0),
@@ -647,6 +777,20 @@ pub fn step_handling(row: HRow, up: bool) {
             HRow::FinalDrive => step_mult(&mut h.final_drive, up, 0.05, 0.6, 1.6),
             // A gear the car does not have is left alone.
             HRow::Gear(i) if i < gears => step_mult(&mut h.ratios[i], up, 0.02, 0.5, 2.0),
+            HRow::TractionBias => step_opt(&mut h.traction_bias, own.traction_bias, up, 0.02),
+            HRow::LowSpeedTraction => step_abs(&mut h.low_speed_traction_loss, own.low_speed_traction_loss, up, 0.05, 0.0, 3.0),
+            HRow::TravelUpFront => step_abs(&mut h.travel_up_front, own.travel_up_cm[0], up, 0.5, 1.0, 60.0),
+            HRow::TravelUpRear => step_abs(&mut h.travel_up_rear, own.travel_up_cm[1], up, 0.5, 1.0, 60.0),
+            HRow::TravelDownFront => step_abs(&mut h.travel_down_front, own.travel_down_cm[0], up, 0.5, -60.0, -0.5),
+            HRow::TravelDownRear => step_abs(&mut h.travel_down_rear, own.travel_down_cm[1], up, 0.5, -60.0, -0.5),
+            HRow::ComLong => step_abs(&mut h.com_long, own.com_long_cm, up, 0.5, -100.0, 100.0),
+            HRow::ComHeight => step_abs(&mut h.com_height, own.com_height_cm, up, 0.5, -100.0, 100.0),
+            HRow::AbsBias => step_opt(&mut h.abs_bias, own.abs_bias, up, 0.02),
+            HRow::ShiftUp => step_abs(&mut h.shift_up_delay, own.shift_up_ms, up, 10.0, 0.0, 1000.0),
+            HRow::ShiftDown => step_abs(&mut h.shift_down_delay, own.shift_down_ms, up, 10.0, 0.0, 1000.0),
+            HRow::InertiaX => step_abs(&mut h.inertia[0], own.inertia[0], up, 0.05, 0.1, 5.0),
+            HRow::InertiaY => step_abs(&mut h.inertia[1], own.inertia[1], up, 0.05, 0.1, 5.0),
+            HRow::InertiaZ => step_abs(&mut h.inertia[2], own.inertia[2], up, 0.05, 0.1, 5.0),
             HRow::Gear(_) | HRow::DrivePreset => {}
         }
     });
@@ -696,8 +840,10 @@ fn apply_preset(p: u32, h: &mut Handling) {
     h.front_drive = front.map(Some);
 }
 
-/// A game mod-item row: stock, then the car's available items in the game's own order.
-fn stance_text(kind: usize, item: Option<u32>) -> (String, bool, f32) {
+/// A game mod-item row: stock, then the car's available items in the game's own order. Ride height shows
+/// the height in cm and tyre width the width in mm when the stock value and the item's change are known;
+/// otherwise the item's place in the list.
+fn stance_text(kind: usize, item: Option<u32>, own: Option<handling::Stock>) -> (String, bool, f32) {
     let t = lang::t();
     let ramp = crate::bench_route::stance::entries(kind);
     if ramp.is_empty() {
@@ -707,6 +853,40 @@ fn stance_text(kind: usize, item: Option<u32>) -> (String, bool, f32) {
         return (t.na.to_owned(), true, -1.0);
     };
     let share = if ramp.len() > 1 { at as f32 / (ramp.len() - 1) as f32 } else { 0.0 };
+    if matches!(kind, crate::bench_route::stance::HEIGHT_FRONT | crate::bench_route::stance::HEIGHT_REAR) && ramp.len() == 61 {
+        // The ramp sits around stock: -30..-1 cm, stock (0 cm) in the middle, +1..+30 cm.
+        let cm = match item {
+            None => 0.0,
+            Some(_) => at as f32 - 30.0,
+        };
+        let text = if cm == 0.0 { fill(t.height, &["0"]) } else { fill(t.height, &[&format!("{cm:+.0}")]) };
+        return (text, cm != 0.0, ((cm + 30.0) / 60.0).clamp(0.0, 1.0));
+    }
+    if matches!(kind, crate::bench_route::stance::WHEEL_WIDTH_FRONT | crate::bench_route::stance::WHEEL_WIDTH_REAR) {
+        let stock_m = own.map_or(0.0, |o| {
+            if kind == crate::bench_route::stance::WHEEL_WIDTH_FRONT { o.tyre_width_front } else { o.tyre_width_rear }
+        });
+        if stock_m > 0.0 {
+            let stock_mm = stock_m * 1000.0;
+            let (text, changed) = match item {
+                None => (format!("{stock_mm:.0} MM"), false),
+                Some(v) => match crate::bench_route::stance::width_delta(v) {
+                    Some(delta) => {
+                        let new_mm = (stock_m + delta) * 1000.0;
+                        (format!("{stock_mm:.0}  >  {new_mm:.0} MM"), true)
+                    }
+                    None => return rank_text(&ramp, at, item, share),
+                },
+            };
+            return (text, changed, share);
+        }
+    }
+    rank_text(&ramp, at, item, share)
+}
+
+/// The item's place in the car's list: stock, or "rank / items".
+fn rank_text(ramp: &[Option<u32>], at: usize, item: Option<u32>, share: f32) -> (String, bool, f32) {
+    let t = lang::t();
     match item {
         None => (t.stock.to_owned(), false, share),
         Some(_) => {
@@ -738,6 +918,33 @@ fn abs_text(v: Option<f32>, own: f32, lo: f32, hi: f32) -> (String, bool, f32) {
     (format!("{now:.2}"), v.is_some(), share(now, lo, hi))
 }
 
+/// An absolute row with a real unit: stock, or stock > new, and its bar.
+fn abs_value(v: Option<f32>, stock: f32, unit: &str, decimals: usize, lo: f32, hi: f32) -> (String, bool, f32) {
+    let now = v.unwrap_or(stock);
+    let changed = v.is_some();
+    let fmt = |x: f32| match decimals {
+        0 => format!("{x:.0}"),
+        1 => format!("{x:.1}"),
+        _ => format!("{x:.2}"),
+    };
+    let suffix = if unit.is_empty() { String::new() } else { format!(" {unit}") };
+    let text = if changed {
+        format!("{}  >  {}{suffix}", fmt(stock), fmt(now))
+    } else {
+        format!("{}{suffix}", fmt(stock))
+    };
+    (text, changed, share(now, lo, hi))
+}
+
+/// A signed cm row (centre of mass): stock, or stock > new, with a plus sign.
+fn signed_cm(v: Option<f32>, stock: f32, lo: f32, hi: f32) -> (String, bool, f32) {
+    let now = v.unwrap_or(stock);
+    let changed = v.is_some();
+    let fmt = |x: f32| format!("{x:+.1} CM");
+    let text = if changed { format!("{}  >  {}", fmt(stock), fmt(now)) } else { fmt(stock) };
+    (text, changed, share(now, lo, hi))
+}
+
 /// A handling row's text, whether it differs from stock, and its bar (0 to 1; below 0 none).
 pub fn handling_text(row: HRow, s: &Setup) -> (String, bool, f32) {
     let t = lang::t();
@@ -748,6 +955,62 @@ pub fn handling_text(row: HRow, s: &Setup) -> (String, bool, f32) {
     match row {
         HRow::GripFront => mult(h.grip_front, 0.3, 3.0),
         HRow::GripRear => mult(h.grip_rear, 0.3, 3.0),
+        HRow::TractionBias => {
+            let v = h.traction_bias.or(own.map(|o| o.traction_bias)).unwrap_or(0.5);
+            (fill(t.bias_front, &[&format!("{:.0}", v * 100.0)]), h.traction_bias.is_some(), v.clamp(0.0, 1.0))
+        }
+        HRow::LowSpeedTraction => match own {
+            Some(o) => abs_value(h.low_speed_traction_loss, o.low_speed_traction_loss, "", 2, 0.0, 3.0),
+            None => (t.get_in_a_car.to_owned(), false, -1.0),
+        },
+        HRow::TravelUpFront => match own {
+            Some(o) => abs_value(h.travel_up_front, o.travel_up_cm[0], "CM", 1, 1.0, 60.0),
+            None => (t.get_in_a_car.to_owned(), false, -1.0),
+        },
+        HRow::TravelUpRear => match own {
+            Some(o) => abs_value(h.travel_up_rear, o.travel_up_cm[1], "CM", 1, 1.0, 60.0),
+            None => (t.get_in_a_car.to_owned(), false, -1.0),
+        },
+        HRow::TravelDownFront => match own {
+            Some(o) => abs_value(h.travel_down_front, o.travel_down_cm[0], "CM", 1, -60.0, -0.5),
+            None => (t.get_in_a_car.to_owned(), false, -1.0),
+        },
+        HRow::TravelDownRear => match own {
+            Some(o) => abs_value(h.travel_down_rear, o.travel_down_cm[1], "CM", 1, -60.0, -0.5),
+            None => (t.get_in_a_car.to_owned(), false, -1.0),
+        },
+        HRow::ComLong => match own {
+            Some(o) => signed_cm(h.com_long, o.com_long_cm, -100.0, 100.0),
+            None => (t.get_in_a_car.to_owned(), false, -1.0),
+        },
+        HRow::ComHeight => match own {
+            Some(o) => signed_cm(h.com_height, o.com_height_cm, -100.0, 100.0),
+            None => (t.get_in_a_car.to_owned(), false, -1.0),
+        },
+        HRow::AbsBias => {
+            let v = h.abs_bias.or(own.map(|o| o.abs_bias)).unwrap_or(0.5);
+            (fill(t.bias_front, &[&format!("{:.0}", v * 100.0)]), h.abs_bias.is_some(), v.clamp(0.0, 1.0))
+        }
+        HRow::ShiftUp => match own {
+            Some(o) => abs_value(h.shift_up_delay, o.shift_up_ms, "MS", 0, 0.0, 1000.0),
+            None => (t.get_in_a_car.to_owned(), false, -1.0),
+        },
+        HRow::ShiftDown => match own {
+            Some(o) => abs_value(h.shift_down_delay, o.shift_down_ms, "MS", 0, 0.0, 1000.0),
+            None => (t.get_in_a_car.to_owned(), false, -1.0),
+        },
+        HRow::InertiaX => match own {
+            Some(o) => abs_value(h.inertia[0], o.inertia[0], "", 2, 0.1, 5.0),
+            None => (t.get_in_a_car.to_owned(), false, -1.0),
+        },
+        HRow::InertiaY => match own {
+            Some(o) => abs_value(h.inertia[1], o.inertia[1], "", 2, 0.1, 5.0),
+            None => (t.get_in_a_car.to_owned(), false, -1.0),
+        },
+        HRow::InertiaZ => match own {
+            Some(o) => abs_value(h.inertia[2], o.inertia[2], "", 2, 0.1, 5.0),
+            None => (t.get_in_a_car.to_owned(), false, -1.0),
+        },
         HRow::Steer => match own {
             Some(o) if o.steer_deg > 0.0 => (
                 if (h.steer - 1.0).abs() > 1e-3 {
@@ -781,13 +1044,16 @@ pub fn handling_text(row: HRow, s: &Setup) -> (String, bool, f32) {
         HRow::FrontAxle => abs_text(h.front_drive[3], own.map_or(0.0, |o| o.front_drive[3]), 0.0, 1.0),
         HRow::DriveGripFront => mult(h.drive_grip_front, 0.0, 3.0),
         HRow::DriveGripRear => mult(h.drive_grip_rear, 0.0, 3.0),
-        HRow::Height => stance_text(crate::bench_route::stance::SUSPENSION, s.stance[crate::bench_route::stance::SUSPENSION]),
+        HRow::HeightFront => stance_text(crate::bench_route::stance::HEIGHT_FRONT, s.stance[crate::bench_route::stance::HEIGHT_FRONT], own),
+        HRow::HeightRear => stance_text(crate::bench_route::stance::HEIGHT_REAR, s.stance[crate::bench_route::stance::HEIGHT_REAR], own),
         HRow::BumpFront => mult(h.bump_front, 0.1, 10.0),
         HRow::BumpRear => mult(h.bump_rear, 0.1, 10.0),
         HRow::ReboundFront => mult(h.rebound_front, 0.1, 10.0),
         HRow::ReboundRear => mult(h.rebound_rear, 0.1, 10.0),
-        HRow::SpringA => mult(h.spring_a, 0.0, 10.0),
-        HRow::SpringB => mult(h.spring_b, 0.0, 10.0),
+        HRow::SpringAFront => mult(h.spring_a_front, 0.0, 10.0),
+        HRow::SpringARear => mult(h.spring_a_rear, 0.0, 10.0),
+        HRow::SpringBFront => mult(h.spring_b_front, 0.0, 10.0),
+        HRow::SpringBRear => mult(h.spring_b_rear, 0.0, 10.0),
         HRow::Mass => match own {
             Some(o) if o.mass_kg > 0.0 => (
                 if (h.mass - 1.0).abs() > 1e-3 {
@@ -803,7 +1069,16 @@ pub fn handling_text(row: HRow, s: &Setup) -> (String, bool, f32) {
         HRow::DownforceFront => mult(h.downforce_front, 0.0, 5.0),
         HRow::DownforceRear => mult(h.downforce_rear, 0.0, 5.0),
         HRow::Drag => mult(h.drag, 0.0, 30.0),
-        HRow::FinalDrive => mult(h.final_drive, 0.6, 1.6),
+        HRow::FinalDrive => match own {
+            Some(o) if o.final_drive > 0.0 => {
+                let base = o.final_drive;
+                let now = base * h.final_drive;
+                let changed = (h.final_drive - 1.0).abs() > 1e-3;
+                let text = if changed { format!("{base:.2}  >  {now:.2}") } else { format!("{base:.2}") };
+                (text, changed, share(h.final_drive, 0.6, 1.6))
+            }
+            _ => mult(h.final_drive, 0.6, 1.6),
+        },
         HRow::Gear(i) => {
             let Some(o) = own else { return (t.get_in_a_car.to_owned(), false, -1.0) };
             // A gear the car does not have has nothing to show or to change.
@@ -842,12 +1117,8 @@ impl WRow {
     pub fn label(self) -> &'static str {
         let t = lang::t();
         match self {
-            WRow::CamberFront => t.w_camber_front,
-            WRow::CamberRear => t.w_camber_rear,
-            WRow::TrackFront => t.w_track_front,
-            WRow::TrackRear => t.w_track_rear,
-            WRow::WidthFront => t.w_width_front,
-            WRow::WidthRear => t.w_width_rear,
+            WRow::CamberFront | WRow::TrackFront | WRow::WidthFront => t.sub_front,
+            WRow::CamberRear | WRow::TrackRear | WRow::WidthRear => t.sub_rear,
         }
     }
 }
@@ -880,6 +1151,7 @@ pub fn step_wheels(row: WRow, up: bool) {
 pub fn wheels_text(row: WRow, s: &Setup) -> (String, bool, f32) {
     let w = &s.wheels;
     let t = lang::t();
+    let own = handling::stock();
     let deg = |v: f32| (if v.abs() < 1e-3 { t.stock.to_owned() } else { fill(t.steer, &[&format!("{v:+.1}")]) }, v.abs() >= 1e-3, (v + 15.0) / 30.0);
     let cm = |v: f32| {
         let c = v * 100.0;
@@ -892,11 +1164,11 @@ pub fn wheels_text(row: WRow, s: &Setup) -> (String, bool, f32) {
         WRow::TrackRear => cm(w.track_rear),
         WRow::WidthFront => {
             let kind = crate::bench_route::stance::WHEEL_WIDTH_FRONT;
-            stance_text(kind, s.stance[kind])
+            stance_text(kind, s.stance[kind], own)
         }
         WRow::WidthRear => {
             let kind = crate::bench_route::stance::WHEEL_WIDTH_REAR;
-            stance_text(kind, s.stance[kind])
+            stance_text(kind, s.stance[kind], own)
         }
     }
 }

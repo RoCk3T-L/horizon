@@ -28,9 +28,30 @@ pub fn take_look_cost() -> (u64, u64, u64) {
     (LOOKS.swap(0, Ordering::Relaxed), LOOK_US.swap(0, Ordering::Relaxed), LOOK_WORST.swap(0, Ordering::Relaxed))
 }
 
+/// A front / rear pair of rows under one heading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Group {
+    General,
+    DriveGrip,
+    TireGrip,
+    Width,
+    Camber,
+    Track,
+    RideHeight,
+    Bump,
+    Rebound,
+    RollStiffness,
+    SuspensionStiffness,
+    Downforce,
+    TravelUp,
+    TravelDown,
+    GearRatios,
+}
+
 /// A row of the top list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
+    Group(Group),
     Power,
     Top,
     Handling(crate::horizon_tune::HRow),
@@ -47,45 +68,84 @@ fn rows() -> &'static [(Row, Option<&'static str>)] {
     static ROWS: std::sync::OnceLock<Vec<(Row, Option<&'static str>)>> = std::sync::OnceLock::new();
     ROWS.get_or_init(|| {
         // Tuning only: one section a part of the car; Page Up and Page Down move between them. Each
-        // section holds enough rows to be worth a stop.
+        // section holds enough rows to be worth a stop. Front / rear pairs share one heading.
         vec![
-            (Row::Power, Some("ENGINE")),
+            (Row::Group(Group::General), Some("ENGINE")),
+            (Row::Power, None),
             (Row::Top, None),
             (Row::Cam, None),
             (Row::Volume, None),
             (Row::EngineSound, None),
-            (Row::Handling(H::DrivePreset), Some("DRIVETRAIN")),
+            (Row::Group(Group::General), Some("DRIVETRAIN")),
+            (Row::Handling(H::DrivePreset), None),
             (Row::Handling(H::DriveBias), None),
             (Row::Handling(H::FrontCoupling), None),
             (Row::Handling(H::FrontPreload), None),
             (Row::Handling(H::FrontLock), None),
             (Row::Handling(H::FrontAxle), None),
+            (Row::Group(Group::DriveGrip), None),
             (Row::Handling(H::DriveGripFront), None),
             (Row::Handling(H::DriveGripRear), None),
-            (Row::Handling(H::GripFront), Some("TIRES")),
+            (Row::Group(Group::General), Some("TIRES")),
+            (Row::Handling(H::TractionBias), None),
+            (Row::Handling(H::LowSpeedTraction), None),
+            (Row::Group(Group::TireGrip), None),
+            (Row::Handling(H::GripFront), None),
             (Row::Handling(H::GripRear), None),
+            (Row::Group(Group::Width), None),
             (Row::Wheels(W::WidthFront), None),
             (Row::Wheels(W::WidthRear), None),
-            (Row::Handling(H::Steer), Some("ALIGNMENT")),
+            (Row::Group(Group::General), Some("ALIGNMENT")),
+            (Row::Handling(H::Steer), None),
+            (Row::Group(Group::Camber), None),
             (Row::Wheels(W::CamberFront), None),
             (Row::Wheels(W::CamberRear), None),
+            (Row::Group(Group::Track), None),
             (Row::Wheels(W::TrackFront), None),
             (Row::Wheels(W::TrackRear), None),
-            (Row::Handling(H::Mass), Some("CHASSIS")),
-            (Row::Handling(H::Height), None),
+            (Row::Group(Group::General), Some("CHASSIS")),
+            (Row::Handling(H::Mass), None),
+            (Row::Handling(H::ComLong), None),
+            (Row::Handling(H::ComHeight), None),
+            (Row::Handling(H::InertiaX), None),
+            (Row::Handling(H::InertiaY), None),
+            (Row::Handling(H::InertiaZ), None),
+            (Row::Group(Group::RideHeight), None),
+            (Row::Handling(H::HeightFront), None),
+            (Row::Handling(H::HeightRear), None),
+            (Row::Group(Group::TravelUp), None),
+            (Row::Handling(H::TravelUpFront), None),
+            (Row::Handling(H::TravelUpRear), None),
+            (Row::Group(Group::TravelDown), None),
+            (Row::Handling(H::TravelDownFront), None),
+            (Row::Handling(H::TravelDownRear), None),
+            (Row::Group(Group::Bump), None),
             (Row::Handling(H::BumpFront), None),
             (Row::Handling(H::BumpRear), None),
+            (Row::Group(Group::Rebound), None),
             (Row::Handling(H::ReboundFront), None),
             (Row::Handling(H::ReboundRear), None),
-            (Row::Handling(H::SpringA), None),
-            (Row::Handling(H::SpringB), None),
-            (Row::Handling(H::DownforceFront), Some("AERO")),
-            (Row::Handling(H::DownforceRear), None),
+            (Row::Group(Group::RollStiffness), None),
+            (Row::Handling(H::SpringAFront), None),
+            (Row::Handling(H::SpringARear), None),
+            (Row::Group(Group::SuspensionStiffness), None),
+            (Row::Handling(H::SpringBFront), None),
+            (Row::Handling(H::SpringBRear), None),
+            (Row::Group(Group::General), Some("AERO")),
             (Row::Handling(H::Drag), None),
-            (Row::Handling(H::Brake), Some("BRAKES")),
+            (Row::Group(Group::Downforce), None),
+            (Row::Handling(H::DownforceFront), None),
+            (Row::Handling(H::DownforceRear), None),
+            (Row::Group(Group::General), Some("BRAKES")),
+            (Row::Handling(H::Brake), None),
             (Row::Handling(H::BrakeBias), None),
+            (Row::Handling(H::AbsBias), None),
             (Row::Handling(H::Handbrake), None),
-            (Row::Handling(H::FinalDrive), Some("GEARING")),
+            (Row::Group(Group::General), Some("TRANSMISSION")),
+            (Row::Handling(H::ShiftUp), None),
+            (Row::Handling(H::ShiftDown), None),
+            (Row::Group(Group::GearRatios), None),
+            (Row::Handling(H::FinalDrive), None),
             (Row::Handling(H::Gear(0)), None),
             (Row::Handling(H::Gear(1)), None),
             (Row::Handling(H::Gear(2)), None),
@@ -94,13 +154,91 @@ fn rows() -> &'static [(Row, Option<&'static str>)] {
             (Row::Handling(H::Gear(5)), None),
             (Row::Handling(H::Gear(6)), None),
             (Row::Handling(H::Gear(7)), None),
-            (Row::Language, Some("SETTINGS")),
+            (Row::Group(Group::General), Some("SETTINGS")),
+            (Row::Language, None),
         ]
     })
 }
 
+fn is_header(row: Row) -> bool {
+    matches!(row, Row::Group(_))
+}
+
+fn group_name(g: Group) -> &'static str {
+    let t = lang::t();
+    match g {
+        Group::General => t.group_general,
+        Group::DriveGrip => t.h_drive_grip,
+        Group::TireGrip => t.group_grip,
+        Group::Width => t.w_width,
+        Group::Camber => t.w_camber,
+        Group::Track => t.w_track,
+        Group::RideHeight => t.h_height,
+        Group::Bump => t.h_bump,
+        Group::Rebound => t.h_rebound,
+        Group::RollStiffness => t.h_spring_a,
+        Group::SuspensionStiffness => t.h_spring_b,
+        Group::Downforce => t.h_downforce,
+        Group::TravelUp => t.h_travel_up,
+        Group::TravelDown => t.h_travel_down,
+        Group::GearRatios => t.group_gears,
+    }
+}
+
+/// The first selectable row in a section of `count` rows starting at `first`.
+fn first_selectable(first: usize, count: usize) -> usize {
+    let rows = rows();
+    (0..count).find(|&k| !is_header(rows[first + k].0)).unwrap_or(0)
+}
+
+/// Moves `from` by `steps` selectable rows in `dir` (positive: down), wrapping, skipping headings.
+fn seek_selectable(first: usize, count: usize, from: usize, dir: isize, steps: usize) -> usize {
+    let rows = rows();
+    if count == 0 {
+        return 0;
+    }
+    let mut i = from.min(count - 1);
+    if is_header(rows[first + i].0) {
+        i = first_selectable(first, count);
+    }
+    for _ in 0..steps {
+        for _ in 0..count {
+            i = if dir >= 0 { (i + 1) % count } else { (i + count - 1) % count };
+            if !is_header(rows[first + i].0) {
+                break;
+            }
+        }
+    }
+    i
+}
+
+/// What the menu can show: the full list only when the player's car is read and tunable; otherwise a
+/// single hint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuState {
+    NoCar,
+    Loading,
+    NotTunable,
+    Ready,
+}
+
+fn menu_state() -> MenuState {
+    if !crate::bench_route::in_vehicle() {
+        return MenuState::NoCar;
+    }
+    if crate::bench_route::handling::ready() {
+        MenuState::Ready
+    } else if crate::bench_route::handling::failed() {
+        MenuState::NotTunable
+    } else {
+        MenuState::Loading
+    }
+}
+
 struct Menu {
     open: bool,
+    /// What the last look showed: a change redraws the menu (hint to list, or back).
+    state: MenuState,
     /// The cursor and the first row shown, on the tuning list and on the engine sound list.
     cursor: [usize; 2],
     top: [usize; 2],
@@ -133,6 +271,7 @@ enum Act {
 
 static MENU: std::sync::Mutex<Menu> = std::sync::Mutex::new(Menu {
     open: false,
+    state: MenuState::NoCar,
     cursor: [0; 2],
     top: [0; 2],
     section: 0,
@@ -172,6 +311,7 @@ pub fn input(held: u32, toggle: bool, anything: bool) -> bool {
             m.open = true;
             m.swallow = false;
             m.note = None;
+            m.state = menu_state();
             show(&m);
         }
         return true;
@@ -182,6 +322,25 @@ pub fn input(held: u32, toggle: bool, anything: bool) -> bool {
         }
         m.swallow = false;
         return false;
+    }
+    // A car comes and goes, or its values finish loading: redraw the hint or the list at once.
+    let state = menu_state();
+    if state != m.state {
+        m.state = state;
+        m.repeat = None;
+        if state != MenuState::Ready {
+            m.prompt = None;
+            m.sounds = false;
+            m.note = None;
+        }
+        show(&m);
+    }
+    if m.state != MenuState::Ready {
+        // Only the hint is up: no row can be picked or stepped; the menu key or Back closes it.
+        if pressed & BACK != 0 {
+            close(&mut m);
+        }
+        return true;
     }
     // A question up takes every key: the arrows pick the answer, Enter takes it, Esc drops it.
     if m.prompt.is_some() {
@@ -262,7 +421,7 @@ fn section_name(key: &str) -> &'static str {
         "CHASSIS" => t.sec_chassis,
         "AERO" => t.sec_aero,
         "BRAKES" => t.sec_brakes,
-        "GEARING" => t.sec_gearing,
+        "TRANSMISSION" => t.sec_gearing,
         _ => t.sec_settings,
     }
 }
@@ -306,7 +465,8 @@ fn act_on(m: &mut Menu, act: u32) {
     if !m.sounds && act & (SECTION_NEXT | SECTION_PREV) != 0 {
         let n = sections().len();
         m.section = if act & SECTION_PREV != 0 { (m.section + n - 1) % n } else { (m.section + 1) % n };
-        m.cursor[0] = 0;
+        let (_, first, count) = sec(m);
+        m.cursor[0] = first_selectable(first, count);
         m.top[0] = 0;
         return;
     }
@@ -315,8 +475,11 @@ fn act_on(m: &mut Menu, act: u32) {
     if n == 0 {
         return;
     }
-    let at = m.cursor[level].min(n - 1);
     let (_, first, _) = sec(m);
+    let mut at = m.cursor[level].min(n - 1);
+    if !m.sounds && is_header(rows()[first + at].0) {
+        at = first_selectable(first, n);
+    }
     let row = (!m.sounds).then(|| rows()[first + at].0);
     // Left / Right on the language row switch it, in place.
     if row == Some(Row::Language) && act & (LEFT | RIGHT) != 0 {
@@ -353,14 +516,26 @@ fn act_on(m: &mut Menu, act: u32) {
         return;
     }
     let page = VISIBLE - 1;
-    let to = if act & UP != 0 {
-        if at == 0 { n - 1 } else { at - 1 }
+    let to = if m.sounds {
+        if act & UP != 0 {
+            if at == 0 { n - 1 } else { at - 1 }
+        } else if act & DOWN != 0 {
+            if at + 1 >= n { 0 } else { at + 1 }
+        } else if act & LEFT != 0 {
+            at.saturating_sub(page)
+        } else if act & RIGHT != 0 {
+            (at + page).min(n - 1)
+        } else {
+            at
+        }
+    } else if act & UP != 0 {
+        seek_selectable(first, n, at, -1, 1)
     } else if act & DOWN != 0 {
-        if at + 1 >= n { 0 } else { at + 1 }
+        seek_selectable(first, n, at, 1, 1)
     } else if act & LEFT != 0 {
-        at.saturating_sub(page)
+        seek_selectable(first, n, at, -1, page)
     } else if act & RIGHT != 0 {
-        (at + page).min(n - 1)
+        seek_selectable(first, n, at, 1, page)
     } else {
         at
     };
@@ -369,6 +544,11 @@ fn act_on(m: &mut Menu, act: u32) {
         m.top[level] = to;
     } else if to >= m.top[level] + VISIBLE {
         m.top[level] = to + 1 - VISIBLE;
+    }
+    // Keep the group heading right above the selected row in view (the General heading of a section,
+    // for one): landing on a section's first row must not leave its heading scrolled off the top.
+    if !m.sounds && to > 0 && is_header(rows()[first + to - 1].0) && m.top[level] > to - 1 {
+        m.top[level] = to - 1;
     }
     if act & BACK != 0 {
         if m.sounds {
@@ -421,6 +601,7 @@ fn row_of(i: usize, setup: &crate::horizon_tune::Setup) -> (String, Right) {
     use crate::horizon_tune as tune;
     let t = lang::t();
     match rows()[i].0 {
+        Row::Group(_) => (String::new(), Right::None),
         Row::Power => (t.row_power.to_owned(), Right::Tune(tune::power_text(setup), setup.hp.is_some() || (setup.mult - 1.0).abs() > 1e-3, tune::power_share(setup))),
         Row::Top => {
             let text = match crate::bench_route::vehicle_top_speed().map(|v| v * 2.236_936) {
@@ -474,6 +655,29 @@ fn look(m: &Menu) {
     // Reads the saved tunes first, and with them the language picked last time, before any word.
     let setup = crate::horizon_tune::setup();
     let t = lang::t();
+    // No tunable car yet (or its values are still loading): a single hint, not the full list.
+    let state = menu_state();
+    if state != MenuState::Ready {
+        let (x0, w) = (110.0f32, 640.0f32);
+        let mut out = Vec::with_capacity(16);
+        out.push(shaded(0.0, 0.0, x0 + w + 110.0, 1080.0, -160.0, [0.0, 0.0, 0.02, 0.55], [0.0, 0.0, 0.02, 0.40]));
+        let hint = match state {
+            MenuState::NoCar => t.get_in_a_car,
+            MenuState::NotTunable => t.not_tunable,
+            _ => t.loading,
+        };
+        let lines = wrap(Face::Title, 28.0, w - 60.0, hint);
+        let ph = 74.0 + lines.len() as f32 * 36.0;
+        let py = 540.0 - ph / 2.0;
+        out.push(panel(x0, py, w, ph, 0.0));
+        out.push(solid(x0, py, 6.0, ph, 0.0, PINK));
+        for (i, line) in lines.iter().enumerate() {
+            out.push(text(x0 + w / 2.0, py + 52.0 + i as f32 * 36.0, 28.0, Face::Title, Align::Centre, WHITE, line.clone()));
+        }
+        crate::fui::show(Slot::Menu, Layer { anchor: [0.0, 0.0], scale: 1.0, items: out });
+        crate::fui::hide(Slot::Prompt);
+        return;
+    }
     let level = usize::from(m.sounds);
     let n = len(m);
     let at = m.cursor[level].min(n.saturating_sub(1));
@@ -484,6 +688,7 @@ fn look(m: &Menu) {
     out.push(shaded(0.0, 0.0, x0 + w + 110.0, 1080.0, -160.0, [0.0, 0.0, 0.02, 0.55], [0.0, 0.0, 0.02, 0.40]));
     // The heading: where, the title with its pink mark, the count.
     let (sec_name, first, _) = sec(m);
+    let row = (!m.sounds).then(|| rows()[first + at].0);
     let crumb = if m.sounds {
         format!("HORIZON  /  {}", t.crumb_sound)
     } else {
@@ -493,7 +698,14 @@ fn look(m: &Menu) {
     out.push(solid(x0, 118.0, 12.0, 58.0, 10.0, PINK));
     let title = if m.sounds { t.engine_sound } else { t.tune }.to_owned();
     shadowed(&mut out, x0 + 30.0, 170.0, 68.0, Face::Title, Align::Left, WHITE, &title);
-    out.push(text(x0 + w, 170.0, 28.0, Face::Title, Align::Right, DIM, format!("{} / {}", at + 1, n)));
+    let (pos, total) = if m.sounds {
+        (at + 1, n)
+    } else {
+        let rows = rows();
+        let selectable = |k: &usize| !is_header(rows[first + k].0);
+        ((0..=at).filter(selectable).count(), (0..n).filter(selectable).count())
+    };
+    out.push(text(x0 + w, 170.0, 28.0, Face::Title, Align::Right, DIM, format!("{pos} / {total}")));
     // The sections, a tab each, as a tuning screen's: Tab moves between them, and the strip scrolls when
     // they do not all fit.
     let mut list_top = 196.0f32;
@@ -543,6 +755,14 @@ fn look(m: &Menu) {
     let mut y = list_top;
     for k in top..(top + VISIBLE).min(n) {
         let i = first + k;
+        let row = rows()[i].0;
+        if let Row::Group(g) = row {
+            out.push(shaded(x0, y, w, row_h, 0.0, with_alpha(WHITE, 0.14), with_alpha(WHITE, 0.06)));
+            out.push(solid(x0, y, 5.0, row_h, 0.0, PINK));
+            out.push(text(x0 + 24.0, y + 31.0, 24.0, Face::Title, Align::Left, WHITE, group_name(g)));
+            y += row_h + gap;
+            continue;
+        }
         let selected = k == at;
         let (label, right) = if m.sounds {
             match k.checked_sub(1) {
@@ -658,7 +878,6 @@ fn look(m: &Menu) {
         y += h + 10.0;
     }
     // Whether the row under the cursor is one Left / Right steps, and what Enter does on it.
-    let row = (!m.sounds).then(|| rows()[first + at].0);
     let on_tune = matches!(
         row,
         Some(Row::Power | Row::Top | Row::Handling(_) | Row::Wheels(_) | Row::Volume | Row::Cam | Row::Language)
