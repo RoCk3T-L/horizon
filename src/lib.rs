@@ -13,6 +13,7 @@
 //! - the picture is drawn over the layer's swap chain (`overlay`) instead of in its own frame.
 
 mod bench_route;
+mod chart;
 mod fstyle;
 mod fui;
 mod input;

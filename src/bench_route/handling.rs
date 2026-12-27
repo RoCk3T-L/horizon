@@ -235,6 +235,17 @@ struct Comps {
     damage: Option<u64>,
 }
 
+impl Comps {
+    fn same(&self, other: &Comps) -> bool {
+        self.chassis == other.chassis
+            && self.wheels == other.wheels
+            && self.suspension == other.suspension
+            && self.downforce == other.downforce
+            && self.drivetrain == other.drivetrain
+            && self.damage == other.damage
+    }
+}
+
 /// One car's stock values (read from its components before any edit).
 #[derive(Clone, Default)]
 struct Own {
@@ -290,6 +301,79 @@ struct Own {
     ups: Vec<f32>,
 }
 
+/// The stock values remembered for a vehicle instance, with the components they were read from (or
+/// that the tune was written into). A car re-entered in the same session keeps the components our tune
+/// was written into; reading those again would report the tune as the car's own.
+#[derive(Clone)]
+struct StockRecord {
+    ptr: u64,
+    id: u32,
+    comps: Comps,
+    own: Own,
+    /// The components carry a tune of ours: re-entering must write the saved tune over the stock
+    /// values again, even where the saved tune is stock, or the old values stay on the car.
+    tuned: bool,
+    /// The gearbox object's tables may carry our ratios / up-shift speeds from a previous entry.
+    gearbox_tuned: bool,
+}
+
+static STOCK_RECORDS: Mutex<Vec<StockRecord>> = Mutex::new(Vec::new());
+
+fn remembered_stock(ptr: u64, id: u32, comps: &Comps) -> Option<(Own, bool, bool)> {
+    let records = STOCK_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+    records
+        .iter()
+        .find(|r| r.ptr == ptr && r.id == id && r.comps.same(comps))
+        .map(|r| (r.own.clone(), r.tuned, r.gearbox_tuned))
+}
+
+fn remember_stock(ptr: u64, id: u32, comps: &Comps, own: &Own) {
+    let mut records = STOCK_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = records.iter_mut().find(|r| r.ptr == ptr && r.id == id) {
+        // Keep the stock gearbox tables already learned if this read has none (a component rebuild
+        // reads the drivetrain's ratios but not the transmission object's up-shift speeds).
+        let (ups, max_rpm) = (r.own.ups.clone(), r.own.max_rpm);
+        r.comps = *comps;
+        r.own = own.clone();
+        if r.own.ups.is_empty() && !ups.is_empty() {
+            r.own.ups = ups;
+            r.own.max_rpm = max_rpm;
+        }
+        return;
+    }
+    if records.len() >= 64 {
+        records.remove(0);
+    }
+    records.push(StockRecord { ptr, id, comps: *comps, own: own.clone(), tuned: false, gearbox_tuned: false });
+}
+
+fn remember_flags(ptr: u64, id: u32, tuned: bool, gearbox_tuned: bool) {
+    let mut records = STOCK_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = records.iter_mut().find(|r| r.ptr == ptr && r.id == id) {
+        r.tuned = tuned;
+        r.gearbox_tuned = gearbox_tuned;
+    }
+}
+
+fn remember_gearbox_stock(ptr: u64, id: u32, own: &Own) {
+    let mut records = STOCK_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = records.iter_mut().find(|r| r.ptr == ptr && r.id == id) {
+        r.own.ratios = own.ratios.clone();
+        r.own.ups = own.ups.clone();
+        r.own.gears = own.gears;
+        r.own.max_rpm = own.max_rpm;
+    }
+}
+
+/// The components changed (they were made the car's own): keep the remembered stock for the new
+/// pointers, so re-entering the car still finds it.
+fn remember_comps(ptr: u64, id: u32, comps: &Comps) {
+    let mut records = STOCK_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = records.iter_mut().find(|r| r.ptr == ptr && r.id == id) {
+        r.comps = *comps;
+    }
+}
+
 struct Car {
     vehicle: Entity,
     ptr: u64,
@@ -316,6 +400,11 @@ struct Car {
     /// The game replaced the handling components because of an edit of its own (a height item, an
     /// upgrade): the wheels must be bound to the new components once the tune is back in.
     rebind: bool,
+    /// The car was entered still carrying a tune of ours: the saved tune has to be written over the
+    /// stock values in full, even the parts that are stock in the saved tune.
+    carried_tune: bool,
+    /// The transmission object's tables may still carry our ratios / up-shift speeds.
+    gearbox_tuned: bool,
     /// When the wheels were last set up: a rebuild right after it is its own echo, not an edit.
     set_up_at: Option<Instant>,
     /// How far the read of this car has got (a stage a look).
@@ -350,6 +439,8 @@ impl Car {
             resetup_at: None,
             resetup_for: None,
             rebind: false,
+            carried_tune: false,
+            gearbox_tuned: false,
             set_up_at: None,
             stage: Stage::Object,
             stock_at: None,
@@ -428,8 +519,8 @@ pub(super) fn current_raise(v: Entity) -> Option<[f32; 2]> {
 
 /// Keeps the published tyre radius in step with the wheel the game set up (a wheel rebuild replaces the
 /// wheel objects; the gear chart follows it).
-fn publish_tyre_radius(wc: Option<u64>) {
-    let Some(r) = wc.and_then(tyre_radius_of) else { return };
+fn publish_tyre_radius(id: u32) {
+    let Some(r) = wheel_comp(id).and_then(tyre_radius_of) else { return };
     let mut seen = STOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(st) = seen.as_mut()
         && (st.tyre_radius - r).abs() > 1e-4
@@ -764,15 +855,20 @@ fn learn_gearbox(car: &mut Car) -> bool {
         return false;
     }
     let gears = rd::<u32>(gb + 0xd4).unwrap_or(0).clamp(1, 8);
-    let Some(ratios) = rd::<u64>(gb + 0x28).filter(|&p| p > 0x10000) else { return false };
-    let Some(ups) = rd::<u64>(gb + 0x48).filter(|&p| p > 0x10000) else { return false };
-    car.own.ratios = (0..u64::from(gears)).map(|i| rd::<f32>(ratios + i * 4).unwrap_or(0.0)).collect();
-    car.own.ups = (0..u64::from(gears)).map(|i| rd::<f32>(ups + i * 4).unwrap_or(0.0)).collect();
     car.own.gears = gears;
     car.own.gearbox = gb;
     // The engine's top speed sits in the transmission's state block (the sixth float after +0xa0): every
     // up-shift speed logged stays under it, so it is what a shift point can be raised to.
     car.own.max_rpm = rd::<f32>(gb + 0xb8).filter(|&r| (1000.0..=15000.0).contains(&r)).unwrap_or(0.0);
+    // A car entered carrying our tune may still have its tuned ratios and up-shift speeds in the
+    // transmission object: keep the stock ones remembered for the car instead of reading them as stock.
+    if !(car.gearbox_tuned && car.own.ratios.len() == gears as usize && !car.own.ups.is_empty()) {
+        let Some(ratios) = rd::<u64>(gb + 0x28).filter(|&p| p > 0x10000) else { return false };
+        let Some(ups) = rd::<u64>(gb + 0x48).filter(|&p| p > 0x10000) else { return false };
+        car.own.ratios = (0..u64::from(gears)).map(|i| rd::<f32>(ratios + i * 4).unwrap_or(0.0)).collect();
+        car.own.ups = (0..u64::from(gears)).map(|i| rd::<f32>(ups + i * 4).unwrap_or(0.0)).collect();
+        remember_gearbox_stock(car.ptr, car.id, &car.own);
+    }
     let (count, stock_ratios, stock_rpm) = gear_stock(&car.own);
     let top = car.own.max_rpm;
     if let Some(st) = STOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -783,6 +879,11 @@ fn learn_gearbox(car: &mut Car) -> bool {
     }
     tracing::info!(gearbox = format!("{gb:#x}"), gears, top, "horizon handling: the car's gearbox tables read");
     true
+}
+
+/// Whether the gearbox tune asks for the car's own ratios and up-shift speeds.
+fn gearbox_stock(h: &Handling) -> bool {
+    h.final_drive == 1.0 && h.ratios == [1.0; 8] && h.shift_rpm == [0.0; 8]
 }
 
 /// The forward gears' stock values: their count, their ratios and their up-shift speeds in RPM (0 where the
@@ -808,11 +909,11 @@ fn gear_stock(own: &Own) -> (u32, [f32; 8], [f32; 8]) {
 
 /// Writes the asked gear ratios and shift points over the car's own (the forward gears only: the reverse
 /// gear, index 0, is left as it is, and so is the top gear's up-shift entry, the game's "never" mark).
-fn write_gearbox(veh: u64, own: &Own, h: &Handling, was: Option<Handling>) {
+fn write_gearbox(veh: u64, own: &Own, h: &Handling, was: Option<Handling>, force: bool) {
     let was = was.unwrap_or(STOCK);
     // Nothing asked for here that was not already in: a slider of another block writes nothing at all.
     if own.gearbox == 0
-        || (h.ratios == was.ratios && h.shift_rpm == was.shift_rpm && h.final_drive == was.final_drive)
+        || (!force && h.ratios == was.ratios && h.shift_rpm == was.shift_rpm && h.final_drive == was.final_drive)
     {
         return;
     }
@@ -941,7 +1042,7 @@ fn drivetrain_ratios(dt: u64, pg: &mut Pages) -> Option<(Vec<f32>, u32)> {
     any.then_some((ratios, u32::from(n)))
 }
 
-fn read_own(c: &Comps) -> Option<Own> {
+fn read_own(c: &Comps, id: u32) -> Option<Own> {
     let w = c.wheels?;
     let mut pg = Pages::new();
     let mass = c.chassis.and_then(|ch| pg.rd::<f32>(ch + 0x08)).unwrap_or(0.0);
@@ -955,7 +1056,8 @@ fn read_own(c: &Comps) -> Option<Own> {
         .and_then(|d| pg.rd::<f32>(d + 0x18))
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(0.0);
-    let (tyre_radius, rim_radius, tyre_width_front, tyre_width_rear) = wheel_sizes(&mut pg, w);
+    let (tyre_radius, rim_radius, tyre_width_front, tyre_width_rear) =
+        wheel_comp(id).map_or((0.0, 0.0, 0.0, 0.0), |wc| wheel_sizes(&mut pg, wc));
     let com = [
         c.chassis.and_then(|ch| pg.rd::<f32>(ch + 0x24)).unwrap_or(0.0),
         c.chassis.and_then(|ch| pg.rd::<f32>(ch + 0x28)).unwrap_or(0.0),
@@ -1044,14 +1146,16 @@ fn read_own(c: &Comps) -> Option<Own> {
 
 /// Writes `h` over the car's own values into its (own) components, a block at a time: a block whose values
 /// did not move since the last apply is left alone, so a held slider writes only what it steps.
-fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>) {
+fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>, force: bool) {
     let was = was.unwrap_or(STOCK);
-    let chassis = h.mass != was.mass
+    let chassis = force
+        || h.mass != was.mass
         || h.drag != was.drag
         || h.com_long != was.com_long
         || h.com_height != was.com_height
         || h.inertia != was.inertia;
-    let wheels = h.steer != was.steer
+    let wheels = force
+        || h.steer != was.steer
         || h.brake != was.brake
         || h.brake_bias != was.brake_bias
         || h.handbrake != was.handbrake
@@ -1065,7 +1169,8 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>) {
         || h.low_speed_traction_loss != was.low_speed_traction_loss
         || h.abs_bias != was.abs_bias
         || h.wheel_mass != was.wheel_mass;
-    let suspension = h.bump_front != was.bump_front
+    let suspension = force
+        || h.bump_front != was.bump_front
         || h.bump_rear != was.bump_rear
         || h.rebound_front != was.rebound_front
         || h.rebound_rear != was.rebound_rear
@@ -1077,9 +1182,11 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>) {
         || h.travel_up_rear != was.travel_up_rear
         || h.travel_down_front != was.travel_down_front
         || h.travel_down_rear != was.travel_down_rear;
-    let downforce = h.downforce_front != was.downforce_front || h.downforce_rear != was.downforce_rear;
-    let drivetrain = h.shift_up_delay != was.shift_up_delay || h.shift_down_delay != was.shift_down_delay;
-    let damage = h.damage != was.damage;
+    let downforce = force || h.downforce_front != was.downforce_front || h.downforce_rear != was.downforce_rear;
+    let drivetrain = force
+        || h.shift_up_delay != was.shift_up_delay
+        || h.shift_down_delay != was.shift_down_delay;
+    let damage = force || h.damage != was.damage;
     if let Some(ch) = c.chassis
         && chassis
     {
@@ -1091,12 +1198,12 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>) {
             wr(ch + 0x0c, own.drag * h.drag);
         }
         // Centre of mass: longitudinal offset (+0x24) and height (+0x28), metres; the lateral is 0.
-        if own.com[0] != 0.0 || own.com[1] != 0.0 || h.com_long.is_some() || h.com_height.is_some() {
+        if force || own.com[0] != 0.0 || own.com[1] != 0.0 || h.com_long.is_some() || h.com_height.is_some() {
             wr(ch + 0x24, h.com_long.map_or(own.com[0], |v| v / 100.0));
             wr(ch + 0x28, h.com_height.map_or(own.com[1], |v| v / 100.0));
         }
         // Inertia multipliers (+0x30, +0x34, +0x38).
-        if own.inertia.iter().any(|&v| v != 0.0) || h.inertia.iter().any(Option::is_some) {
+        if force || own.inertia.iter().any(|&v| v != 0.0) || h.inertia.iter().any(Option::is_some) {
             for (i, at) in [0x30u64, 0x34, 0x38].into_iter().enumerate() {
                 wr(ch + at, h.inertia[i].unwrap_or(own.inertia[i]));
             }
@@ -1141,16 +1248,16 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>) {
         wr(w + 0xcc, own.handbrake * h.handbrake);
         // Front traction share (+0x100), low-speed traction loss (+0x108), ABS front share (+0xdc), wheel
         // mass (+0x188).
-        if own.traction_bias > 0.0 || h.traction_bias.is_some() {
+        if force || own.traction_bias > 0.0 || h.traction_bias.is_some() {
             wr(w + 0x100, h.traction_bias.unwrap_or(own.traction_bias).clamp(0.0, 1.0));
         }
-        if own.low_speed_traction_loss > 0.0 || h.low_speed_traction_loss.is_some() {
+        if force || own.low_speed_traction_loss > 0.0 || h.low_speed_traction_loss.is_some() {
             wr(w + 0x108, h.low_speed_traction_loss.unwrap_or(own.low_speed_traction_loss).clamp(0.0, 5.0));
         }
-        if own.abs_bias > 0.0 || h.abs_bias.is_some() {
+        if force || own.abs_bias > 0.0 || h.abs_bias.is_some() {
             wr(w + 0xdc, h.abs_bias.unwrap_or(own.abs_bias).clamp(0.0, 1.0));
         }
-        if own.wheel_mass > 0.0 || h.wheel_mass.is_some() {
+        if force || own.wheel_mass > 0.0 || h.wheel_mass.is_some() {
             wr(w + 0x188, h.wheel_mass.unwrap_or(own.wheel_mass).clamp(1.0, 500.0));
         }
         if let Some(tyres) = rd::<u64>(w + 0x1f8).filter(|&t| t > 0x10000) {
@@ -1196,10 +1303,10 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>) {
         && drivetrain
     {
         // Upshift (+0x84) and downshift (+0x88) delay, seconds.
-        if own.shift_up_delay > 0.0 || h.shift_up_delay.is_some() {
+        if force || own.shift_up_delay > 0.0 || h.shift_up_delay.is_some() {
             wr(dt + 0x84, h.shift_up_delay.map_or(own.shift_up_delay, |v| v / 1000.0));
         }
-        if own.shift_down_delay > 0.0 || h.shift_down_delay.is_some() {
+        if force || own.shift_down_delay > 0.0 || h.shift_down_delay.is_some() {
             wr(dt + 0x88, h.shift_down_delay.map_or(own.shift_down_delay, |v| v / 1000.0));
         }
     }
@@ -1208,7 +1315,7 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>) {
     {
         // Damage multipliers: collision (+0x08), deformation (+0x10), engine (+0x14), weapon (+0x0c).
         for (i, at) in [0x08u64, 0x10, 0x14, 0x0c].into_iter().enumerate() {
-            if own.damage[i] > 0.0 || h.damage[i].is_some() {
+            if force || own.damage[i] > 0.0 || h.damage[i].is_some() {
                 wr(d + at, h.damage[i].unwrap_or(own.damage[i]));
             }
         }
@@ -1251,6 +1358,36 @@ fn resetup(veh: u64) {
     tracing::info!(done, "horizon handling: wheels set up again");
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reentered_car_keeps_its_stock_values_and_tune_flag() {
+        let comps = Comps {
+            chassis: Some(0x1111),
+            wheels: Some(0x2222),
+            suspension: None,
+            downforce: None,
+            drivetrain: Some(0x3333),
+            damage: None,
+        };
+        let mut own = Own::default();
+        own.shift_up_delay = 0.1;
+        own.shift_down_delay = 0.035;
+        remember_stock(0xdead_0001, 7, &comps, &own);
+        remember_flags(0xdead_0001, 7, true, false);
+        let (got, tuned, gearbox_tuned) = remembered_stock(0xdead_0001, 7, &comps).expect("remembered");
+        assert_eq!(got.shift_up_delay, 0.1);
+        assert_eq!(got.shift_down_delay, 0.035);
+        assert!(tuned);
+        assert!(!gearbox_tuned);
+        // A car with different components is not this record.
+        let other = Comps { chassis: Some(0x9999), ..comps };
+        assert!(remembered_stock(0xdead_0001, 7, &other).is_none());
+    }
+}
+
 /// One stage of the read of a new car (its object, its component table, its own values); true once the car
 /// is read and its tune can be written.
 fn read_stage(v: Entity) -> bool {
@@ -1291,7 +1428,22 @@ fn read_stage(v: Entity) -> bool {
         }
         Stage::Own => {
             let ptr = car.ptr;
-            match read_own(&car.comps) {
+            let id = car.id;
+            let (own, carried_tune, gearbox_tuned) = match remembered_stock(ptr, id, &car.comps) {
+                Some((own, tuned, gb_tuned)) => (Some(own), tuned, gb_tuned),
+                None => (
+                    read_own(&car.comps, car.id).map(|own| {
+                        remember_stock(ptr, id, &car.comps, &own);
+                        remember_flags(ptr, id, false, false);
+                        own
+                    }),
+                    false,
+                    false,
+                ),
+            };
+            car.carried_tune = carried_tune;
+            car.gearbox_tuned = gearbox_tuned;
+            match own {
                 Some(own) => {
                     let up = |i: usize| own.axles.get(i).map_or(0.0, |a| a[2] * 100.0);
                     let down = |i: usize| own.axles.get(i).map_or(0.0, |a| a[3] * 100.0);
@@ -1429,7 +1581,14 @@ pub(super) fn tick(v: Entity) {
                 c.applied = None;
                 // The components the game just put in carry its own changes (a height item's modifiers):
                 // read the car's own values again so the tune is written over those, not over the old ones.
-                if let Some(mut fresh) = read_own(&c.comps) {
+                if let Some(mut fresh) = read_own(&c.comps, c.id) {
+                    // The fresh components are the car's own again (plus the game's own changes): remember
+                    // them as the stock, so a later entry does not take this read for a tuned one.
+                    let mut stock = fresh.clone();
+                    if stock.ups.is_empty() && !c.own.ups.is_empty() {
+                        stock.ups = c.own.ups.clone();
+                        stock.max_rpm = c.own.max_rpm;
+                    }
                     // Keep what the transmission object gave once it was seen; before that the drivetrain
                     // component's ratios read with the fresh components are the better ones.
                     if c.own.gearbox != 0 {
@@ -1440,6 +1599,9 @@ pub(super) fn tick(v: Entity) {
                         fresh.max_rpm = c.own.max_rpm;
                     }
                     c.own = fresh;
+                    c.carried_tune = false;
+                    remember_stock(c.ptr, c.id, &c.comps, &stock);
+                    remember_flags(c.ptr, c.id, false, c.gearbox_tuned);
                 }
                 // A rebuild right after the wheels were set up is the set-up's own echo (the game re-copies
                 // the model's values when it rebuilds): the tune goes back in, and no second set-up is asked
@@ -1456,7 +1618,7 @@ pub(super) fn tick(v: Entity) {
         return;
     }
     let Some(car) = car.as_mut().filter(|c| c.ptr != 0) else { return };
-    publish_tyre_radius(car.comps.wheels);
+    publish_tyre_radius(car.id);
     probe_gearbox(car.ptr);
     let relearned = learn_gearbox(car);
     // The full menu waits for the own values, and for the gearbox tables when the game exposes them.
@@ -1482,7 +1644,11 @@ pub(super) fn tick(v: Entity) {
     if car.applied == Some(want) {
         // The transmission object was rebuilt: put the gearbox tune on the new tables.
         if relearned {
-            write_gearbox(car.ptr, &car.own, &want, None);
+            write_gearbox(car.ptr, &car.own, &want, None, car.gearbox_tuned);
+            if car.own.gearbox > 0x10000 {
+                car.gearbox_tuned = !gearbox_stock(&want);
+            }
+            remember_flags(car.ptr, car.id, want != STOCK, car.gearbox_tuned);
         }
         if car.rebind {
             car.resetup_at = Some(Instant::now() + RESETUP_AFTER);
@@ -1491,8 +1657,20 @@ pub(super) fn tick(v: Entity) {
         }
         return;
     }
-    // Stock asked of a car never edited: nothing to do.
+    // Stock asked of a car never edited (or a car that still carries an old tune of ours): put the
+    // car's own values back if it was carrying our tune.
     if car.applied.is_none() && want == STOCK {
+        if car.carried_tune {
+            write(&car.comps, &car.own, &want, None, true);
+            car.carried_tune = false;
+            car.resetup_at = Some(Instant::now() + RESETUP_AFTER);
+            car.resetup_for = Some(want);
+        }
+        if car.gearbox_tuned && car.own.gearbox > 0x10000 {
+            write_gearbox(car.ptr, &car.own, &want, None, true);
+            car.gearbox_tuned = false;
+        }
+        remember_flags(car.ptr, car.id, false, car.gearbox_tuned);
         car.applied = Some(want);
         if car.rebind {
             car.resetup_at = Some(Instant::now() + RESETUP_AFTER);
@@ -1534,6 +1712,8 @@ pub(super) fn tick(v: Entity) {
     // changes them, so the list is built once and left alone after that.
     if made_own {
         car.watch = watch(&car.slots);
+        // The stock values stay the car's; only the components they are written into changed.
+        remember_comps(car.ptr, car.id, &car.comps);
     }
     // The transmission object keeps the drivetrain component it was built with: when the tune's copy
     // replaces it, point the object at the copy so the shift delays are read from the one written.
@@ -1546,8 +1726,14 @@ pub(super) fn tick(v: Entity) {
     {
         wr_ptr(car.own.gearbox + 0x08, dt);
     }
-    write(&car.comps, &car.own, &want, car.applied);
-    write_gearbox(car.ptr, &car.own, &want, car.applied);
+    let force = car.carried_tune;
+    write(&car.comps, &car.own, &want, car.applied, force);
+    write_gearbox(car.ptr, &car.own, &want, car.applied, force || car.gearbox_tuned);
+    car.carried_tune = false;
+    if car.own.gearbox > 0x10000 {
+        car.gearbox_tuned = !gearbox_stock(&want);
+    }
+    remember_flags(car.ptr, car.id, want != STOCK, car.gearbox_tuned);
     // The wheels are set up again only for what they cache (the tyres, the suspension, the drive shares):
     // a change to anything else — the chassis, the steer lock, the brakes, the downforce, the gearbox — is
     // read live and costs no frame at all. And only once for a given tune: putting the same values back

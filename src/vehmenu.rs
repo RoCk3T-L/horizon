@@ -46,6 +46,9 @@ enum Group {
     TravelUp,
     TravelDown,
     GearRatios,
+    ShiftPoints,
+    Steering,
+    ShiftDelays,
 }
 
 /// A row of the top list.
@@ -59,105 +62,119 @@ enum Row {
     Volume,
     EngineSound,
     Cam,
+    PresetsOpen,
+    PresetSave,
     Language,
 }
 
-/// The top list's rows, with the sections they start.
-fn rows() -> &'static [(Row, Option<&'static str>)] {
+/// The forward gears the car has, or 8 while its gearbox has not been read yet.
+fn current_gears() -> usize {
+    crate::bench_route::handling::stock()
+        .map(|s| s.gears as usize)
+        .filter(|&g| g > 0)
+        .unwrap_or(8)
+        .min(8)
+}
+
+/// The top list's rows, with the sections they start. The rows of gears the car does not have are left
+/// out (a gearbox not read yet shows all eight until its count is known).
+fn rows() -> Vec<(Row, Option<&'static str>)> {
     use crate::horizon_tune::{HRow as H, WRow as W};
-    static ROWS: std::sync::OnceLock<Vec<(Row, Option<&'static str>)>> = std::sync::OnceLock::new();
-    ROWS.get_or_init(|| {
-        // Tuning only: one section a part of the car; Page Up and Page Down move between them. Each
-        // section holds enough rows to be worth a stop. Front / rear pairs share one heading.
-        vec![
-            (Row::Group(Group::General), Some("ENGINE")),
-            (Row::Power, None),
-            (Row::Top, None),
-            (Row::Cam, None),
-            (Row::Volume, None),
-            (Row::EngineSound, None),
-            (Row::Group(Group::General), Some("DRIVETRAIN")),
-            (Row::Handling(H::DrivePreset), None),
-            (Row::Handling(H::DriveBias), None),
-            (Row::Handling(H::FrontCoupling), None),
-            (Row::Handling(H::FrontPreload), None),
-            (Row::Handling(H::FrontLock), None),
-            (Row::Handling(H::FrontAxle), None),
-            (Row::Group(Group::DriveGrip), None),
-            (Row::Handling(H::DriveGripFront), None),
-            (Row::Handling(H::DriveGripRear), None),
-            (Row::Group(Group::General), Some("TIRES")),
-            (Row::Handling(H::TractionBias), None),
-            (Row::Handling(H::LowSpeedTraction), None),
-            (Row::Group(Group::TireGrip), None),
-            (Row::Handling(H::GripFront), None),
-            (Row::Handling(H::GripRear), None),
-            (Row::Group(Group::Width), None),
-            (Row::Wheels(W::WidthFront), None),
-            (Row::Wheels(W::WidthRear), None),
-            (Row::Group(Group::General), Some("ALIGNMENT")),
-            (Row::Handling(H::Steer), None),
-            (Row::Group(Group::Camber), None),
-            (Row::Wheels(W::CamberFront), None),
-            (Row::Wheels(W::CamberRear), None),
-            (Row::Group(Group::Track), None),
-            (Row::Wheels(W::TrackFront), None),
-            (Row::Wheels(W::TrackRear), None),
-            (Row::Group(Group::General), Some("CHASSIS")),
-            (Row::Handling(H::Mass), None),
-            (Row::Handling(H::ComLong), None),
-            (Row::Handling(H::ComHeight), None),
-            (Row::Handling(H::InertiaX), None),
-            (Row::Handling(H::InertiaY), None),
-            (Row::Handling(H::InertiaZ), None),
-            (Row::Group(Group::RideHeight), None),
-            (Row::Handling(H::HeightFront), None),
-            (Row::Handling(H::HeightRear), None),
-            (Row::Group(Group::TravelUp), None),
-            (Row::Handling(H::TravelUpFront), None),
-            (Row::Handling(H::TravelUpRear), None),
-            (Row::Group(Group::TravelDown), None),
-            (Row::Handling(H::TravelDownFront), None),
-            (Row::Handling(H::TravelDownRear), None),
-            (Row::Group(Group::Bump), None),
-            (Row::Handling(H::BumpFront), None),
-            (Row::Handling(H::BumpRear), None),
-            (Row::Group(Group::Rebound), None),
-            (Row::Handling(H::ReboundFront), None),
-            (Row::Handling(H::ReboundRear), None),
-            (Row::Group(Group::RollStiffness), None),
-            (Row::Handling(H::SpringAFront), None),
-            (Row::Handling(H::SpringARear), None),
-            (Row::Group(Group::SuspensionStiffness), None),
-            (Row::Handling(H::SpringBFront), None),
-            (Row::Handling(H::SpringBRear), None),
-            (Row::Group(Group::General), Some("AERO")),
-            (Row::Handling(H::Drag), None),
-            (Row::Group(Group::Downforce), None),
-            (Row::Handling(H::DownforceFront), None),
-            (Row::Handling(H::DownforceRear), None),
-            (Row::Group(Group::General), Some("BRAKES")),
-            (Row::Handling(H::Brake), None),
-            (Row::Handling(H::BrakeBias), None),
-            (Row::Handling(H::AbsBias), None),
-            (Row::Handling(H::Handbrake), None),
-            (Row::Group(Group::General), Some("TRANSMISSION")),
-            (Row::Handling(H::ShiftUp), None),
-            (Row::Handling(H::ShiftDown), None),
-            (Row::Group(Group::GearRatios), None),
-            (Row::Handling(H::FinalDrive), None),
-            (Row::Handling(H::Gear(0)), None),
-            (Row::Handling(H::Gear(1)), None),
-            (Row::Handling(H::Gear(2)), None),
-            (Row::Handling(H::Gear(3)), None),
-            (Row::Handling(H::Gear(4)), None),
-            (Row::Handling(H::Gear(5)), None),
-            (Row::Handling(H::Gear(6)), None),
-            (Row::Handling(H::Gear(7)), None),
-            (Row::Group(Group::General), Some("SETTINGS")),
-            (Row::Language, None),
-        ]
-    })
+    let gears = current_gears();
+    let mut r = vec![
+        (Row::Group(Group::General), Some("ENGINE")),
+        (Row::Power, None),
+        (Row::Top, None),
+        (Row::Cam, None),
+        (Row::Volume, None),
+        (Row::EngineSound, None),
+        // Drivetrain and transmission next to each other: both are the powertrain.
+        (Row::Group(Group::General), Some("DRIVETRAIN")),
+        (Row::Handling(H::DrivePreset), None),
+        (Row::Handling(H::DriveBias), None),
+        (Row::Handling(H::FrontCoupling), None),
+        (Row::Handling(H::FrontPreload), None),
+        (Row::Handling(H::FrontLock), None),
+        (Row::Handling(H::FrontAxle), None),
+        (Row::Group(Group::DriveGrip), None),
+        (Row::Handling(H::DriveGripFront), None),
+        (Row::Handling(H::DriveGripRear), None),
+        (Row::Group(Group::ShiftDelays), Some("TRANSMISSION")),
+        (Row::Handling(H::ShiftUp), None),
+        (Row::Handling(H::ShiftDown), None),
+        (Row::Group(Group::GearRatios), None),
+        (Row::Handling(H::FinalDrive), None),
+    ];
+    for i in 0..gears {
+        r.push((Row::Handling(H::Gear(i)), None));
+    }
+    r.push((Row::Group(Group::ShiftPoints), None));
+    for i in 0..gears {
+        r.push((Row::Handling(H::ShiftRpm(i)), None));
+    }
+    r.extend([
+        (Row::Group(Group::General), Some("TIRES")),
+        (Row::Handling(H::TractionBias), None),
+        (Row::Handling(H::LowSpeedTraction), None),
+        (Row::Group(Group::TireGrip), None),
+        (Row::Handling(H::GripFront), None),
+        (Row::Handling(H::GripRear), None),
+        (Row::Group(Group::Width), None),
+        (Row::Wheels(W::WidthFront), None),
+        (Row::Wheels(W::WidthRear), None),
+        (Row::Group(Group::Steering), Some("ALIGNMENT")),
+        (Row::Handling(H::Steer), None),
+        (Row::Group(Group::Camber), None),
+        (Row::Wheels(W::CamberFront), None),
+        (Row::Wheels(W::CamberRear), None),
+        (Row::Group(Group::Track), None),
+        (Row::Wheels(W::TrackFront), None),
+        (Row::Wheels(W::TrackRear), None),
+        (Row::Group(Group::General), Some("CHASSIS")),
+        (Row::Handling(H::Mass), None),
+        (Row::Handling(H::ComLong), None),
+        (Row::Handling(H::ComHeight), None),
+        (Row::Handling(H::InertiaX), None),
+        (Row::Handling(H::InertiaY), None),
+        (Row::Handling(H::InertiaZ), None),
+        (Row::Group(Group::RideHeight), Some("SUSPENSION")),
+        (Row::Handling(H::HeightFront), None),
+        (Row::Handling(H::HeightRear), None),
+        (Row::Group(Group::TravelUp), None),
+        (Row::Handling(H::TravelUpFront), None),
+        (Row::Handling(H::TravelUpRear), None),
+        (Row::Group(Group::TravelDown), None),
+        (Row::Handling(H::TravelDownFront), None),
+        (Row::Handling(H::TravelDownRear), None),
+        (Row::Group(Group::Bump), None),
+        (Row::Handling(H::BumpFront), None),
+        (Row::Handling(H::BumpRear), None),
+        (Row::Group(Group::Rebound), None),
+        (Row::Handling(H::ReboundFront), None),
+        (Row::Handling(H::ReboundRear), None),
+        (Row::Group(Group::RollStiffness), None),
+        (Row::Handling(H::SpringAFront), None),
+        (Row::Handling(H::SpringARear), None),
+        (Row::Group(Group::SuspensionStiffness), None),
+        (Row::Handling(H::SpringBFront), None),
+        (Row::Handling(H::SpringBRear), None),
+        (Row::Group(Group::General), Some("AERO")),
+        (Row::Handling(H::Drag), None),
+        (Row::Group(Group::Downforce), None),
+        (Row::Handling(H::DownforceFront), None),
+        (Row::Handling(H::DownforceRear), None),
+        (Row::Group(Group::General), Some("BRAKES")),
+        (Row::Handling(H::Brake), None),
+        (Row::Handling(H::BrakeBias), None),
+        (Row::Handling(H::AbsBias), None),
+        (Row::Handling(H::Handbrake), None),
+        (Row::Group(Group::General), Some("PRESETS")),
+        (Row::PresetsOpen, None),
+        (Row::PresetSave, None),
+        (Row::Group(Group::General), Some("SETTINGS")),
+        (Row::Language, None),
+    ]);
+    r
 }
 
 fn is_header(row: Row) -> bool {
@@ -182,6 +199,9 @@ fn group_name(g: Group) -> &'static str {
         Group::TravelUp => t.h_travel_up,
         Group::TravelDown => t.h_travel_down,
         Group::GearRatios => t.group_gears,
+        Group::ShiftPoints => t.sec_shift_points,
+        Group::Steering => t.group_steering,
+        Group::ShiftDelays => t.group_shift_delays,
     }
 }
 
@@ -250,23 +270,51 @@ struct Menu {
     swallow: bool,
     /// The engine sound list is open (its rows: stock, then `ENGINE_SOUNDS`).
     sounds: bool,
+    /// The preset list for the current car model is open.
+    presets: bool,
     note: Option<String>,
-    /// A question waiting on an answer; while it is up, it takes every key.
+    /// A question, a name or an action list waiting on an answer; while it is up, it takes every key.
     prompt: Option<Prompt>,
 }
 
-/// A question the menu asks before a step that cannot be taken back.
-struct Prompt {
-    question: String,
-    /// Which answer is on: yes, or no (the one it opens on).
-    yes: bool,
-    act: Act,
+/// A dialog the menu puts over the list.
+enum Prompt {
+    /// A question before a step that cannot be taken back.
+    Confirm { question: String, yes: bool, act: Act },
+    /// A preset name being typed.
+    Text { title: String, value: String, max: usize, act: Act },
+    /// The actions a preset row offers.
+    Actions { title: String, options: Vec<String>, selected: usize, act: Act },
 }
 
-/// What a prompt's yes does. One per step that cannot be undone.
+/// What a prompt does once it is answered.
 #[derive(Clone, Copy)]
 enum Act {
     Reset,
+    SavePreset,
+    PresetMenu(usize),
+    OverwritePreset(usize),
+    RenamePreset(usize),
+    DeletePreset(usize),
+}
+
+/// A key typed while a name is being entered; the hook pushes it, the menu's own poll takes it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TextEvent {
+    Char(char),
+    Backspace,
+    Enter,
+    Escape,
+}
+
+static TEXT_EVENTS: std::sync::Mutex<Vec<TextEvent>> = std::sync::Mutex::new(Vec::new());
+
+pub fn wants_text() -> bool {
+    MENU.lock().map(|m| m.open && matches!(m.prompt, Some(Prompt::Text { .. }))).unwrap_or(false)
+}
+
+pub(crate) fn text_event(ev: TextEvent) {
+    TEXT_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push(ev);
 }
 
 static MENU: std::sync::Mutex<Menu> = std::sync::Mutex::new(Menu {
@@ -279,6 +327,7 @@ static MENU: std::sync::Mutex<Menu> = std::sync::Mutex::new(Menu {
     repeat: None,
     swallow: false,
     sounds: false,
+    presets: false,
     note: None,
     prompt: None,
 });
@@ -311,6 +360,9 @@ pub fn input(held: u32, toggle: bool, anything: bool) -> bool {
             m.open = true;
             m.swallow = false;
             m.note = None;
+            m.sounds = false;
+            m.presets = false;
+            m.prompt = None;
             m.state = menu_state();
             show(&m);
         }
@@ -331,6 +383,7 @@ pub fn input(held: u32, toggle: bool, anything: bool) -> bool {
         if state != MenuState::Ready {
             m.prompt = None;
             m.sounds = false;
+            m.presets = false;
             m.note = None;
         }
         show(&m);
@@ -342,35 +395,21 @@ pub fn input(held: u32, toggle: bool, anything: bool) -> bool {
         }
         return true;
     }
-    // A question up takes every key: the arrows pick the answer, Enter takes it, Esc drops it.
+    // A dialog up takes every key: a question, a name being typed or a preset's actions.
     if m.prompt.is_some() {
-        let mut answer = None;
-        if let Some(p) = m.prompt.as_mut() {
-            if pressed & DIRECTIONS != 0 {
-                p.yes = !p.yes;
-            } else if pressed & CONFIRM != 0 {
-                answer = Some(p.yes);
-            } else if pressed & BACK != 0 {
-                answer = Some(false);
-            }
+        if handle_prompt(&mut m, pressed) {
+            show(&m);
         }
-        if let Some(yes) = answer {
-            let act = m.prompt.take().map(|p| p.act);
-            m.note = Some(match (yes, act) {
-                (true, Some(Act::Reset)) => {
-                    crate::horizon_tune::reset();
-                    lang::t().note_reset.to_owned()
-                }
-                _ => lang::t().note_unchanged.to_owned(),
-            });
-        }
-        show(&m);
         return true;
     }
-    // R: the reset question, from wherever the cursor is (not over the engine sound list).
-    if pressed & RESET != 0 && !m.sounds {
+    // R: the reset question, from wherever the cursor is (not over the sound or preset lists).
+    if pressed & RESET != 0 && !m.sounds && !m.presets {
         m.note = None;
-        m.prompt = Some(Prompt { question: lang::t().reset_question.to_owned(), yes: false, act: Act::Reset });
+        m.prompt = Some(Prompt::Confirm {
+            question: lang::t().reset_question.to_owned(),
+            yes: false,
+            act: Act::Reset,
+        });
         show(&m);
         return true;
     }
@@ -397,11 +436,174 @@ pub fn input(held: u32, toggle: bool, anything: bool) -> bool {
     true
 }
 
+/// Handles the dialog that is up; true when it changed something to redraw.
+fn handle_prompt(m: &mut Menu, pressed: u32) -> bool {
+    let Some(prompt) = m.prompt.take() else { return false };
+    match prompt {
+        Prompt::Confirm { question, yes, act } => {
+            if pressed & DIRECTIONS != 0 {
+                m.prompt = Some(Prompt::Confirm { question, yes: !yes, act });
+                return true;
+            }
+            if pressed & CONFIRM != 0 {
+                confirm_act(m, act, yes);
+                return true;
+            }
+            if pressed & BACK != 0 {
+                confirm_act(m, act, false);
+                return true;
+            }
+            m.prompt = Some(Prompt::Confirm { question, yes, act });
+            false
+        }
+        Prompt::Text { title, mut value, max, act } => {
+            let drained: Vec<TextEvent> = {
+                let mut q = TEXT_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+                q.drain(..).collect()
+            };
+            let mut changed = false;
+            for ev in drained {
+                match ev {
+                    TextEvent::Char(c) => {
+                        if value.chars().count() < max && crate::horizon_tune::preset_name_char(c) {
+                            value.push(c);
+                            changed = true;
+                        }
+                    }
+                    TextEvent::Backspace => {
+                        if value.pop().is_some() {
+                            changed = true;
+                        }
+                    }
+                    TextEvent::Escape => {
+                        m.prompt = None;
+                        return true;
+                    }
+                    TextEvent::Enter => {
+                        let trimmed = value.trim();
+                        if trimmed.is_empty() {
+                            m.note = Some(lang::t().p.note_empty.to_owned());
+                            m.prompt = Some(Prompt::Text { title, value, max, act });
+                            return true;
+                        }
+                        let name = trimmed.to_owned();
+                        text_act(m, act, &name);
+                        return true;
+                    }
+                }
+            }
+            m.prompt = Some(Prompt::Text { title, value, max, act });
+            changed
+        }
+        Prompt::Actions { title, options, mut selected, act } => {
+            if pressed & (UP | DOWN) != 0 {
+                let n = options.len().max(1);
+                selected = if pressed & UP != 0 { (selected + n - 1) % n } else { (selected + 1) % n };
+                m.prompt = Some(Prompt::Actions { title, options, selected, act });
+                return true;
+            }
+            if pressed & BACK != 0 {
+                m.prompt = None;
+                return true;
+            }
+            if pressed & CONFIRM == 0 {
+                m.prompt = Some(Prompt::Actions { title, options, selected, act });
+                return false;
+            }
+            let Act::PresetMenu(index) = act else {
+                m.prompt = None;
+                return true;
+            };
+            let t = lang::t();
+            let name = crate::horizon_tune::presets().get(index).map(|p| p.name.clone()).unwrap_or_default();
+            match selected {
+                0 => {
+                    m.note = Some(match crate::horizon_tune::load_preset(index) {
+                        Some(n) => fill(t.p.note_loaded, &[&n]),
+                        None => t.note_unchanged.to_owned(),
+                    });
+                    m.prompt = None;
+                }
+                1 => {
+                    m.prompt = Some(Prompt::Confirm {
+                        question: fill(t.p.overwrite_confirm, &[&name]),
+                        yes: false,
+                        act: Act::OverwritePreset(index),
+                    });
+                }
+                2 => ask_text(m, t.p.prompt_rename.to_owned(), name, Act::RenamePreset(index)),
+                3 => {
+                    m.prompt = Some(Prompt::Confirm {
+                        question: fill(t.p.delete_confirm, &[&name]),
+                        yes: false,
+                        act: Act::DeletePreset(index),
+                    });
+                }
+                _ => m.prompt = None,
+            }
+            true
+        }
+    }
+}
+
+fn ask_text(m: &mut Menu, title: String, value: String, act: Act) {
+    TEXT_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    m.prompt = Some(Prompt::Text { title, value, max: crate::horizon_tune::PRESET_NAME_MAX, act });
+}
+
+fn confirm_act(m: &mut Menu, act: Act, yes: bool) {
+    let t = lang::t();
+    m.note = Some(match (yes, act) {
+        (true, Act::Reset) => {
+            crate::horizon_tune::reset();
+            t.note_reset.to_owned()
+        }
+        (true, Act::OverwritePreset(i)) => match crate::horizon_tune::overwrite_preset(i) {
+            Some(n) => fill(t.p.note_overwritten, &[&n]),
+            None => t.note_unchanged.to_owned(),
+        },
+        (true, Act::DeletePreset(i)) => match crate::horizon_tune::delete_preset(i) {
+            Some(n) => {
+                if m.presets {
+                    let len = crate::horizon_tune::presets().len();
+                    m.cursor[1] = m.cursor[1].min(len);
+                }
+                fill(t.p.note_deleted, &[&n])
+            }
+            None => t.note_unchanged.to_owned(),
+        },
+        _ => t.note_unchanged.to_owned(),
+    });
+}
+
+fn text_act(m: &mut Menu, act: Act, name: &str) {
+    let t = lang::t();
+    m.note = Some(match act {
+        Act::SavePreset => match crate::horizon_tune::save_preset(name) {
+            Some(n) => {
+                if m.presets {
+                    let list = crate::horizon_tune::presets();
+                    m.cursor[1] = list.iter().position(|p| p.name == n).unwrap_or(list.len().saturating_sub(1));
+                }
+                fill(t.p.note_saved, &[&n])
+            }
+            None => t.p.note_full.to_owned(),
+        },
+        Act::RenamePreset(i) => match crate::horizon_tune::rename_preset(i, name) {
+            Some(n) => fill(t.p.note_renamed, &[&n]),
+            None => t.note_unchanged.to_owned(),
+        },
+        _ => t.note_unchanged.to_owned(),
+    });
+}
+
 fn close(m: &mut Menu) {
     m.open = false;
     m.repeat = None;
     m.swallow = true;
     m.prompt = None;
+    m.sounds = false;
+    m.presets = false;
     crate::fui::hide(crate::fui::Slot::Menu);
     crate::fui::hide(crate::fui::Slot::Prompt);
     // The edits of this session go to disk now, not after another poll.
@@ -419,9 +621,11 @@ fn section_name(key: &str) -> &'static str {
         "TIRES" => t.sec_tires,
         "ALIGNMENT" => t.sec_alignment,
         "CHASSIS" => t.sec_chassis,
+        "SUSPENSION" => t.sec_suspension,
         "AERO" => t.sec_aero,
         "BRAKES" => t.sec_brakes,
         "TRANSMISSION" => t.sec_gearing,
+        "PRESETS" => t.p.sec,
         _ => t.sec_settings,
     }
 }
@@ -431,27 +635,27 @@ fn len(m: &Menu) -> usize {
     if m.sounds {
         return SOUNDS.len() + 1;
     }
+    if m.presets {
+        return crate::horizon_tune::presets().len() + 1;
+    }
     sec(m).2
 }
 
 /// The sections the tuning list is read in (a section starts where a section name is), as (name, first
-/// row, rows).
-fn sections() -> &'static [(&'static str, usize, usize)] {
-    static S: std::sync::OnceLock<Vec<(&'static str, usize, usize)>> = std::sync::OnceLock::new();
-    S.get_or_init(|| {
-        let r = rows();
-        let mut starts: Vec<(usize, &'static str)> = Vec::new();
-        for (i, (_, name)) in r.iter().enumerate() {
-            if let Some(name) = name {
-                starts.push((i, name));
-            }
+/// row, rows). Built from `rows`, so the gear rows the car does not have are left out.
+fn sections() -> Vec<(&'static str, usize, usize)> {
+    let r = rows();
+    let mut starts: Vec<(usize, &'static str)> = Vec::new();
+    for (i, (_, name)) in r.iter().enumerate() {
+        if let Some(name) = name {
+            starts.push((i, name));
         }
-        starts
-            .iter()
-            .enumerate()
-            .map(|(k, &(s, name))| (name, s, starts.get(k + 1).map_or(r.len(), |&(n, _)| n) - s))
-            .collect()
-    })
+    }
+    starts
+        .iter()
+        .enumerate()
+        .map(|(k, &(s, name))| (name, s, starts.get(k + 1).map_or(r.len(), |&(n, _)| n) - s))
+        .collect()
 }
 
 /// The section on screen: its name, its first row, and how many rows it has.
@@ -462,7 +666,7 @@ fn sec(m: &Menu) -> (&'static str, usize, usize) {
 
 fn act_on(m: &mut Menu, act: u32) {
     // Page Up and Page Down: the section before, the one after; the cursor starts at its top.
-    if !m.sounds && act & (SECTION_NEXT | SECTION_PREV) != 0 {
+    if !m.sounds && !m.presets && act & (SECTION_NEXT | SECTION_PREV) != 0 {
         let n = sections().len();
         m.section = if act & SECTION_PREV != 0 { (m.section + n - 1) % n } else { (m.section + 1) % n };
         let (_, first, count) = sec(m);
@@ -470,17 +674,18 @@ fn act_on(m: &mut Menu, act: u32) {
         m.top[0] = 0;
         return;
     }
-    let level = usize::from(m.sounds);
+    let list_screen = m.sounds || m.presets;
+    let level = usize::from(list_screen);
     let n = len(m);
     if n == 0 {
         return;
     }
     let (_, first, _) = sec(m);
     let mut at = m.cursor[level].min(n - 1);
-    if !m.sounds && is_header(rows()[first + at].0) {
+    if !list_screen && is_header(rows()[first + at].0) {
         at = first_selectable(first, n);
     }
-    let row = (!m.sounds).then(|| rows()[first + at].0);
+    let row = (!list_screen).then(|| rows()[first + at].0);
     // Left / Right on the language row switch it, in place.
     if row == Some(Row::Language) && act & (LEFT | RIGHT) != 0 {
         crate::horizon_tune::set_language(lang::cycle(act & RIGHT != 0));
@@ -516,7 +721,7 @@ fn act_on(m: &mut Menu, act: u32) {
         return;
     }
     let page = VISIBLE - 1;
-    let to = if m.sounds {
+    let to = if list_screen {
         if act & UP != 0 {
             if at == 0 { n - 1 } else { at - 1 }
         } else if act & DOWN != 0 {
@@ -547,12 +752,13 @@ fn act_on(m: &mut Menu, act: u32) {
     }
     // Keep the group heading right above the selected row in view (the General heading of a section,
     // for one): landing on a section's first row must not leave its heading scrolled off the top.
-    if !m.sounds && to > 0 && is_header(rows()[first + to - 1].0) && m.top[level] > to - 1 {
+    if !list_screen && to > 0 && is_header(rows()[first + to - 1].0) && m.top[level] > to - 1 {
         m.top[level] = to - 1;
     }
     if act & BACK != 0 {
-        if m.sounds {
+        if list_screen {
             m.sounds = false;
+            m.presets = false;
         } else {
             close(m);
         }
@@ -571,6 +777,27 @@ fn act_on(m: &mut Menu, act: u32) {
         });
         return;
     }
+    if m.presets {
+        let presets = tune::presets();
+        if at >= presets.len() {
+            ask_text(m, lang::t().p.prompt_save.to_owned(), tune::next_preset_name(), Act::SavePreset);
+        } else {
+            let t = lang::t();
+            m.prompt = Some(Prompt::Actions {
+                title: presets[at].name.clone(),
+                options: vec![
+                    t.p.load.to_owned(),
+                    t.p.overwrite.to_owned(),
+                    t.p.rename.to_owned(),
+                    t.p.delete.to_owned(),
+                    t.p.cancel.to_owned(),
+                ],
+                selected: 0,
+                act: Act::PresetMenu(at),
+            });
+        }
+        return;
+    }
     match row {
         Some(Row::EngineSound) => {
             m.sounds = true;
@@ -579,6 +806,15 @@ fn act_on(m: &mut Menu, act: u32) {
             m.cursor[1] = at;
             // The rows shown start at most this late, or the scroll bar's thumb would run off its track.
             m.top[1] = at.saturating_sub(VISIBLE / 2).min((SOUNDS.len() + 1).saturating_sub(VISIBLE));
+        }
+        Some(Row::PresetsOpen) => {
+            m.presets = true;
+            m.sounds = false;
+            m.cursor[1] = 0;
+            m.top[1] = 0;
+        }
+        Some(Row::PresetSave) => {
+            ask_text(m, lang::t().p.prompt_save.to_owned(), tune::next_preset_name(), Act::SavePreset);
         }
         _ => {}
     }
@@ -634,6 +870,11 @@ fn row_of(i: usize, setup: &crate::horizon_tune::Setup) -> (String, Right) {
             let (text, changed, share) = tune::handling_text(h, setup);
             (h.label(), Right::Tune(text, changed, share))
         }
+        Row::PresetsOpen => {
+            let text = tune::matched_preset().unwrap_or_else(|| tune::preset_count().to_string());
+            (t.p.row_open.to_owned(), Right::Value(text))
+        }
+        Row::PresetSave => (t.p.row_save.to_owned(), Right::None),
         Row::Language => (t.row_language.to_owned(), Right::Choice(lang::native_name(lang::lang()).to_owned())),
     }
 }
@@ -678,27 +919,37 @@ fn look(m: &Menu) {
         crate::fui::hide(Slot::Prompt);
         return;
     }
-    let level = usize::from(m.sounds);
+    let list_screen = m.sounds || m.presets;
+    let level = usize::from(list_screen);
     let n = len(m);
     let at = m.cursor[level].min(n.saturating_sub(1));
-    let top = m.top[level];
+    let top = m.top[level].min(n.saturating_sub(1));
     let (x0, w) = (110.0f32, 640.0f32);
     let mut out = Vec::with_capacity(360);
     // A dark wash behind it, its right edge slanted.
     out.push(shaded(0.0, 0.0, x0 + w + 110.0, 1080.0, -160.0, [0.0, 0.0, 0.02, 0.55], [0.0, 0.0, 0.02, 0.40]));
     // The heading: where, the title with its pink mark, the count.
     let (sec_name, first, _) = sec(m);
-    let row = (!m.sounds).then(|| rows()[first + at].0);
+    let row = (!list_screen).then(|| rows()[first + at].0);
     let crumb = if m.sounds {
         format!("HORIZON  /  {}", t.crumb_sound)
+    } else if m.presets {
+        format!("HORIZON  /  {}  /  {}", t.crumb_tune, t.p.sec)
     } else {
         format!("HORIZON  /  {}  /  {}", t.crumb_tune, section_name(sec_name))
     };
     out.push(text(x0 + 2.0, 104.0, 21.0, Face::Title, Align::Left, PINK, crumb));
     out.push(solid(x0, 118.0, 12.0, 58.0, 10.0, PINK));
-    let title = if m.sounds { t.engine_sound } else { t.tune }.to_owned();
+    let title = if m.sounds {
+        t.engine_sound
+    } else if m.presets {
+        t.p.sec
+    } else {
+        t.tune
+    }
+    .to_owned();
     shadowed(&mut out, x0 + 30.0, 170.0, 68.0, Face::Title, Align::Left, WHITE, &title);
-    let (pos, total) = if m.sounds {
+    let (pos, total) = if list_screen {
         (at + 1, n)
     } else {
         let rows = rows();
@@ -709,7 +960,7 @@ fn look(m: &Menu) {
     // The sections, a tab each, as a tuning screen's: Tab moves between them, and the strip scrolls when
     // they do not all fit.
     let mut list_top = 196.0f32;
-    if !m.sounds {
+    if !list_screen {
         let (tab_font, tab_h, tab_gap) = (17.0f32, 32.0f32, 4.0f32);
         let widths: Vec<f32> = sections()
             .iter()
@@ -753,23 +1004,33 @@ fn look(m: &Menu) {
     // The rows of the section, with its scroll bar when it is longer than shown.
     let (row_h, gap) = (46.0f32, 5.0f32);
     let mut y = list_top;
+    let presets = if m.presets { crate::horizon_tune::presets() } else { Vec::new() };
+    if m.presets && presets.is_empty() {
+        out.push(text(x0 + 24.0, y + 26.0, 22.0, Face::Text, Align::Left, DIM, t.p.empty.to_owned()));
+        y += 34.0;
+    }
     for k in top..(top + VISIBLE).min(n) {
-        let i = first + k;
-        let row = rows()[i].0;
-        if let Row::Group(g) = row {
-            out.push(shaded(x0, y, w, row_h, 0.0, with_alpha(WHITE, 0.14), with_alpha(WHITE, 0.06)));
-            out.push(solid(x0, y, 5.0, row_h, 0.0, PINK));
-            out.push(text(x0 + 24.0, y + 31.0, 24.0, Face::Title, Align::Left, WHITE, group_name(g)));
-            y += row_h + gap;
-            continue;
-        }
         let selected = k == at;
         let (label, right) = if m.sounds {
             match k.checked_sub(1) {
                 None => (t.sound_row_stock.to_owned(), Right::Switch(setup.engine.is_none())),
                 Some(s) => (SOUNDS[s].0.to_owned(), if setup.engine == Some(SOUNDS[s].1) { Right::Switch(true) } else { Right::None }),
             }
+        } else if m.presets {
+            match presets.get(k) {
+                Some(p) => (p.name.clone(), if p.loaded { Right::Value(t.p.loaded.to_owned()) } else { Right::None }),
+                None => (t.p.save_row.to_owned(), Right::None),
+            }
         } else {
+            let i = first + k;
+            let row = rows()[i].0;
+            if let Row::Group(g) = row {
+                out.push(shaded(x0, y, w, row_h, 0.0, with_alpha(WHITE, 0.14), with_alpha(WHITE, 0.06)));
+                out.push(solid(x0, y, 5.0, row_h, 0.0, PINK));
+                out.push(text(x0 + 24.0, y + 31.0, 24.0, Face::Title, Align::Left, WHITE, group_name(g)));
+                y += row_h + gap;
+                continue;
+            }
             row_of(i, &setup)
         };
         if selected {
@@ -833,29 +1094,91 @@ fn look(m: &Menu) {
         }
         y += row_h + gap;
     }
-    // The question, in the screen's middle: a layer of its own, over the menu.
+    if !list_screen && sec_name == "TRANSMISSION" {
+        let highlight = match row {
+            Some(Row::Handling(crate::horizon_tune::HRow::Gear(i))) => Some(i),
+            Some(Row::Handling(crate::horizon_tune::HRow::ShiftRpm(i))) => Some(i),
+            _ => None,
+        };
+        let top_mph = crate::bench_route::vehicle_top_speed()
+            .map(|v| v * 2.236_936 + setup.top_add as f32)
+            .or_else(|| (setup.top_add > 0).then_some(setup.top_add as f32));
+        crate::chart::draw(
+            &mut out,
+            820.0,
+            560.0,
+            440.0,
+            360.0,
+            &setup,
+            crate::bench_route::handling::stock(),
+            top_mph,
+            highlight,
+            t.group_gears,
+            t.na,
+        );
+    }
+    // The dialog, in the screen's middle: a layer of its own, over the menu.
     let mut dialog = Vec::new();
     if let Some(p) = &m.prompt {
-        // Wide enough for the hint after the two buttons, so it stays on one line.
-        let pw = (w - 40.0).max(286.0 + crate::fui::measure(Face::Text, 18.0, t.prompt_hint) + 22.0).min(700.0);
-        let lines = wrap(Face::Text, 21.0, pw - 44.0, &p.question);
-        let ph = 136.0 + lines.len().saturating_sub(1) as f32 * 28.0;
-        let (px, py) = (-pw / 2.0, -ph / 2.0);
-        // Straight edges: the panel is a rectangle, so a slanted frame would look skewed around it.
-        dialog.push(solid(px - 4.0, py - 4.0, pw + 8.0, ph + 8.0, 0.0, PINK_DEEP));
-        dialog.push(panel(px, py, pw, ph, 0.0));
-        for (i, line) in lines.iter().enumerate() {
-            dialog.push(text(px + 22.0, py + 34.0 + i as f32 * 28.0, 21.0, Face::Text, Align::Left, WHITE, line.clone()));
+        match p {
+            Prompt::Confirm { question, yes, .. } => {
+                // Wide enough for the hint after the two buttons, so it stays on one line.
+                let pw = (w - 40.0).max(286.0 + crate::fui::measure(Face::Text, 18.0, t.prompt_hint) + 22.0).min(700.0);
+                let lines = wrap(Face::Text, 21.0, pw - 44.0, question);
+                let ph = 136.0 + lines.len().saturating_sub(1) as f32 * 28.0;
+                let (px, py) = (-pw / 2.0, -ph / 2.0);
+                // Straight edges: the panel is a rectangle, so a slanted frame would look skewed around it.
+                dialog.push(solid(px - 4.0, py - 4.0, pw + 8.0, ph + 8.0, 0.0, PINK_DEEP));
+                dialog.push(panel(px, py, pw, ph, 0.0));
+                for (i, line) in lines.iter().enumerate() {
+                    dialog.push(text(px + 22.0, py + 34.0 + i as f32 * 28.0, 21.0, Face::Text, Align::Left, WHITE, line.clone()));
+                }
+                let by = py + 58.0 + lines.len().saturating_sub(1) as f32 * 28.0;
+                let mut bx = px + 22.0;
+                for (label, on) in [(t.yes, *yes), (t.no, !*yes)] {
+                    let bw = 118.0;
+                    dialog.push(solid(bx, by, bw, 42.0, 8.0, if on { WHITE } else { with_alpha(WHITE, 0.10) }));
+                    dialog.push(text(bx + bw / 2.0, by + 28.0, 21.0, Face::Title, Align::Centre, if on { PINK_DEEP } else { SOFT }, label.to_owned()));
+                    bx += bw + 14.0;
+                }
+                dialog.push(text(bx, by + 28.0, 18.0, Face::Text, Align::Left, with_alpha(WHITE, 0.55), t.prompt_hint.to_owned()));
+            }
+            Prompt::Text { title, value, max, .. } => {
+                let pw = 560.0f32;
+                let lines = wrap(Face::Text, 18.0, pw - 44.0, t.p.prompt_text_hint);
+                let ph = 168.0 + lines.len().saturating_sub(1) as f32 * 24.0;
+                let (px, py) = (-pw / 2.0, -ph / 2.0);
+                dialog.push(solid(px - 4.0, py - 4.0, pw + 8.0, ph + 8.0, 0.0, PINK_DEEP));
+                dialog.push(panel(px, py, pw, ph, 0.0));
+                dialog.push(text(px + 22.0, py + 34.0, 22.0, Face::Title, Align::Left, WHITE, title.clone()));
+                let (bx, by, bw, bh) = (px + 22.0, py + 50.0, pw - 44.0, 48.0);
+                dialog.push(solid(bx, by, bw, bh, 6.0, with_alpha(WHITE, 0.10)));
+                dialog.push(solid(bx, by, 4.0, bh, 0.0, PINK));
+                dialog.push(text(bx + 14.0, by + 31.0, 24.0, Face::Title, Align::Left, WHITE, format!("{value}_")));
+                dialog.push(text(bx + bw - 12.0, by + 31.0, 18.0, Face::Text, Align::Right, DIM, format!("{}/{}", value.chars().count(), max)));
+                for (i, line) in lines.iter().enumerate() {
+                    dialog.push(text(px + 22.0, by + bh + 26.0 + i as f32 * 24.0, 18.0, Face::Text, Align::Left, with_alpha(WHITE, 0.55), line.clone()));
+                }
+            }
+            Prompt::Actions { title, options, selected, .. } => {
+                let pw = 440.0f32;
+                let ph = 92.0 + options.len() as f32 * 40.0 + 36.0;
+                let (px, py) = (-pw / 2.0, -ph / 2.0);
+                dialog.push(solid(px - 4.0, py - 4.0, pw + 8.0, ph + 8.0, 0.0, PINK_DEEP));
+                dialog.push(panel(px, py, pw, ph, 0.0));
+                dialog.push(text(px + 22.0, py + 34.0, 22.0, Face::Title, Align::Left, WHITE, title.clone()));
+                let mut oy = py + 52.0;
+                for (i, option) in options.iter().enumerate() {
+                    let on = i == *selected;
+                    if on {
+                        dialog.push(solid(px + 16.0, oy, pw - 32.0, 34.0, 6.0, WHITE));
+                    }
+                    dialog.push(text(px + 30.0, oy + 25.0, 21.0, Face::Text, Align::Left, if on { PINK_DEEP } else { SOFT }, option.clone()));
+                    oy += 40.0;
+                }
+                dialog.push(text(px + 22.0, py + ph - 18.0, 17.0, Face::Text, Align::Left, with_alpha(WHITE, 0.55), t.p.prompt_action_hint.to_owned()));
+            }
         }
-        let by = py + 58.0 + lines.len().saturating_sub(1) as f32 * 28.0;
-        let mut bx = px + 22.0;
-        for (label, on) in [(t.yes, p.yes), (t.no, !p.yes)] {
-            let bw = 118.0;
-            dialog.push(solid(bx, by, bw, 42.0, 8.0, if on { WHITE } else { with_alpha(WHITE, 0.10) }));
-            dialog.push(text(bx + bw / 2.0, by + 28.0, 21.0, Face::Title, Align::Centre, if on { PINK_DEEP } else { SOFT }, label.to_owned()));
-            bx += bw + 14.0;
-        }
-        dialog.push(text(bx, by + 28.0, 18.0, Face::Text, Align::Left, with_alpha(WHITE, 0.55), t.prompt_hint.to_owned()));
     }
     // The scroll bar, when the list is longer than shown.
     if n > VISIBLE {
@@ -878,15 +1201,21 @@ fn look(m: &Menu) {
         y += h + 10.0;
     }
     // Whether the row under the cursor is one Left / Right steps, and what Enter does on it.
-    let on_tune = matches!(
-        row,
-        Some(Row::Power | Row::Top | Row::Handling(_) | Row::Wheels(_) | Row::Volume | Row::Cam | Row::Language)
-    );
-    let enter = match row {
-        _ if m.sounds => t.act_pick,
-        Some(Row::EngineSound) => t.act_open,
-        Some(Row::Power | Row::Top | Row::Handling(_) | Row::Wheels(_) | Row::Volume | Row::Cam | Row::Language) => "",
-        _ => t.act_select,
+    let on_tune = !list_screen
+        && matches!(
+            row,
+            Some(Row::Power | Row::Top | Row::Handling(_) | Row::Wheels(_) | Row::Volume | Row::Cam | Row::Language)
+        );
+    let enter = if m.sounds {
+        t.act_pick
+    } else if m.presets {
+        if at < crate::horizon_tune::presets().len() { t.act_select } else { t.act_open }
+    } else {
+        match row {
+            Some(Row::EngineSound | Row::PresetsOpen | Row::PresetSave) => t.act_open,
+            Some(Row::Power | Row::Top | Row::Handling(_) | Row::Wheels(_) | Row::Volume | Row::Cam | Row::Language) => "",
+            _ => t.act_select,
+        }
     };
     // The keys, a chip each; the row wraps onto the next line before the menu's right edge.
     let mut kx = x0;
@@ -899,7 +1228,7 @@ fn look(m: &Menu) {
         keys.push(("ENTER".to_owned(), enter));
     }
     keys.push(("ESC / BKSP".to_owned(), t.act_back));
-    if !m.sounds {
+    if !list_screen {
         keys.push(("R".to_owned(), t.act_reset));
     }
     keys.push((crate::input::toggle_name().to_owned(), t.act_hide));

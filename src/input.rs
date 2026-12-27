@@ -204,15 +204,30 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
             // SAFETY: the hook's own message, passed on unchanged.
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
-        if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
-            KEYS[vk].store(true, Ordering::Relaxed);
-        } else if message == WM_KEYUP || message == WM_SYSKEYUP {
-            KEYS[vk].store(false, Ordering::Relaxed);
-        }
         // While the menu is open the title gets no keyboard input of its own (the layer's menu does the
         // same with the input it serves). A key we sent ourselves is let through: it is how the game is
         // told about the keys it still held when the menu opened.
         let ours = key.flags.0 & 0x10 != 0; // LLKHF_INJECTED: sent by software, not by the user
+        if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
+            let was_down = KEYS[vk].load(Ordering::Relaxed);
+            KEYS[vk].store(true, Ordering::Relaxed);
+            // A name being typed in the menu takes the character keys before the game could.
+            if !was_down && !ours && crate::vehmenu::wants_text() {
+                use crate::vehmenu::TextEvent;
+                match vk {
+                    0x08 => crate::vehmenu::text_event(TextEvent::Backspace),
+                    0x0D => crate::vehmenu::text_event(TextEvent::Enter),
+                    0x1B => crate::vehmenu::text_event(TextEvent::Escape),
+                    _ => {
+                        if let Some(c) = typed_char(vk) {
+                            crate::vehmenu::text_event(TextEvent::Char(c));
+                        }
+                    }
+                }
+            }
+        } else if message == WM_KEYUP || message == WM_SYSKEYUP {
+            KEYS[vk].store(false, Ordering::Relaxed);
+        }
         // Alt+Tab stays the system's even with the menu open.
         let alt_tab = vk == 0x09 && (down(0x12) || down(0xA4) || down(0xA5));
         if !ours && crate::vehmenu::is_open() && !passes(vk) && !alt_tab {
@@ -225,6 +240,22 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
 
 fn down(vk: usize) -> bool {
     KEYS[vk].load(Ordering::Relaxed)
+}
+
+/// The character a virtual key types with the current shift state, for the preset name editor.
+fn typed_char(vk: usize) -> Option<char> {
+    let shift = down(0x10) || down(0xA0) || down(0xA2);
+    match vk {
+        0x20 => Some(' '),
+        0x30..=0x39 => char::from_u32(vk as u32),
+        0x41..=0x5A => {
+            let c = (vk as u8 as char).to_ascii_lowercase();
+            Some(if shift { c.to_ascii_uppercase() } else { c })
+        }
+        0xBD => Some(if shift { '_' } else { '-' }),
+        0xBE => Some('.'),
+        _ => None,
+    }
 }
 
 /// The menu's actions held, from the keys.

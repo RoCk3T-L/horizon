@@ -50,6 +50,24 @@ pub use crate::bench_route::wheels::Stance as Wheels;
 
 pub const STOCK: Setup = Setup { hp: None, mult: 1.0, top_add: 0, h: handling::STOCK, stance: [None; 9], wheels: crate::bench_route::wheels::STOCK, volume: 0.0, engine: None, cam: 0 };
 
+/// A named snapshot of a tune for one car model.
+#[derive(Clone, Debug, PartialEq)]
+struct Preset {
+    name: String,
+    setup: Setup,
+}
+
+/// What the preset list shows for one preset.
+pub struct PresetInfo {
+    pub name: String,
+    /// The current tune is exactly this preset.
+    pub loaded: bool,
+}
+
+/// The most presets one car model may keep, and the longest a preset name may be.
+const PRESET_MAX: usize = 32;
+pub const PRESET_NAME_MAX: usize = 24;
+
 struct State {
     setup: Setup,
     /// The car (model key) the setup is for.
@@ -57,12 +75,16 @@ struct State {
     /// The setup the game has been told about (None: all of it still has to be, a car was entered).
     pushed: Option<Setup>,
     saved: BTreeMap<u64, Setup>,
+    /// Named presets per car model, in the order they were saved.
+    presets: BTreeMap<u64, Vec<Preset>>,
     autoload: bool,
     autosave: bool,
     /// A change not yet written, and when it was made: a held slider changes the tune many times a
     /// second, and a file write at every step would put disk work in the menu's own path.
     dirty: bool,
     dirty_at: Option<Instant>,
+    presets_dirty: bool,
+    presets_dirty_at: Option<Instant>,
 }
 
 /// How long the edits are left to settle before the tunes go to disk.
@@ -80,16 +102,36 @@ fn take_migrated_stance() -> Option<[Option<u32>; 9]> {
     crate::bench_route::stance::take_migrated().or_else(|| pending.take())
 }
 
-fn path() -> Option<std::path::PathBuf> {
+fn data_dir() -> Option<std::path::PathBuf> {
     if let Some(dir) = std::env::var_os("LARP_DATA_DIR").filter(|d| !d.is_empty()) {
-        return Some(std::path::Path::new(&dir).join("horizon").join("tunes.txt"));
+        return Some(std::path::Path::new(&dir).join("horizon"));
     }
     // A mod has no data folder handed to it: keep the tunes in our own (with the log).
-    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("horizon").join("tunes.txt"))
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("horizon"))
+}
+
+fn path() -> Option<std::path::PathBuf> {
+    data_dir().map(|d| d.join("tunes.txt"))
+}
+
+fn presets_path() -> Option<std::path::PathBuf> {
+    data_dir().map(|d| d.join("presets.txt"))
 }
 
 fn load() -> State {
-    let mut st = State { setup: STOCK, car: None, pushed: None, saved: BTreeMap::new(), autoload: true, autosave: true, dirty: false, dirty_at: None };
+    let mut st = State {
+        setup: STOCK,
+        car: None,
+        pushed: None,
+        saved: BTreeMap::new(),
+        presets: BTreeMap::new(),
+        autoload: true,
+        autosave: true,
+        dirty: false,
+        dirty_at: None,
+        presets_dirty: false,
+        presets_dirty_at: None,
+    };
     let Some(text) = path().and_then(|p| std::fs::read_to_string(p).ok()) else { return st };
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         if line.starts_with("autoload=") || line.starts_with("autosave=") {
@@ -105,133 +147,225 @@ fn load() -> State {
             }
         } else if let Some(rest) = line.strip_prefix("car ") {
             let mut parts = rest.split_whitespace();
-            let Some(model) = parts.next().and_then(|m| u64::from_str_radix(m.trim_start_matches("0x"), 16).ok()) else { continue };
-            let mut setup = STOCK;
-            for kv in parts {
-                match kv.split_once('=') {
-                    Some(("hp", v)) => setup.hp = v.parse().ok().filter(|h: &f32| *h > 0.0),
-                    Some(("mult", v)) => setup.mult = v.parse().unwrap_or(1.0),
-                    Some(("top", v)) => setup.top_add = v.parse().unwrap_or(0),
-                    Some((k, v)) => {
-                        let opt = |v: &str| v.parse::<f32>().ok().filter(|x| x.is_finite());
-                        let h = &mut setup.h;
-                        match k {
-                            // An older save: one grip multiplier for both axles.
-                            "grip" => {
-                                let x = opt(v).unwrap_or(1.0);
-                                h.grip_front = x;
-                                h.grip_rear = x;
-                            }
-                            "steer" => h.steer = opt(v).unwrap_or(1.0),
-                            "brake" => h.brake = opt(v).unwrap_or(1.0),
-                            "handbrake" => h.handbrake = opt(v).unwrap_or(1.0),
-                            "bmpf" => h.bump_front = opt(v).unwrap_or(1.0),
-                            "bmpr" => h.bump_rear = opt(v).unwrap_or(1.0),
-                            "rbnf" => h.rebound_front = opt(v).unwrap_or(1.0),
-                            "rbnr" => h.rebound_rear = opt(v).unwrap_or(1.0),
-                            // An older save: one damping multiplier for both channels of an axle.
-                            "dampf" => {
-                                let x = opt(v).unwrap_or(1.0);
-                                h.bump_front = x;
-                                h.rebound_front = x;
-                            }
-                            "dampr" => {
-                                let x = opt(v).unwrap_or(1.0);
-                                h.bump_rear = x;
-                                h.rebound_rear = x;
-                            }
-                            "spaf" => h.spring_a_front = opt(v).unwrap_or(1.0),
-                            "spar" => h.spring_a_rear = opt(v).unwrap_or(1.0),
-                            "spbf" => h.spring_b_front = opt(v).unwrap_or(1.0),
-                            "spbr" => h.spring_b_rear = opt(v).unwrap_or(1.0),
-                            // An older save: one multiplier for both axles.
-                            "spa" => {
-                                let x = opt(v).unwrap_or(1.0);
-                                h.spring_a_front = x;
-                                h.spring_a_rear = x;
-                            }
-                            "spb" => {
-                                let x = opt(v).unwrap_or(1.0);
-                                h.spring_b_front = x;
-                                h.spring_b_rear = x;
-                            }
-                            // An older save: one multiplier for both axles; the bias keys are dropped.
-                            "damping" => {
-                                let x = opt(v).unwrap_or(1.0);
-                                h.bump_front = x;
-                                h.bump_rear = x;
-                                h.rebound_front = x;
-                                h.rebound_rear = x;
-                            }
-                            "mass" => h.mass = opt(v).unwrap_or(1.0),
-                            "drag" => h.drag = opt(v).unwrap_or(1.0),
-                            "dff" => h.downforce_front = opt(v).unwrap_or(1.0),
-                            "dfr" => h.downforce_rear = opt(v).unwrap_or(1.0),
-                            // An older save: one number for the whole car's downforce.
-                            "downforce" => {
-                                let x = opt(v).unwrap_or(1.0);
-                                h.downforce_front = x;
-                                h.downforce_rear = x;
-                            }
-                            "gripf" => h.grip_front = opt(v).unwrap_or(1.0),
-                            "gripr" => h.grip_rear = opt(v).unwrap_or(1.0),
-                            // An older save: the whole box's ratio scaling, which the final drive now is.
-                            "gear" | "final" => h.final_drive = opt(v).unwrap_or(1.0),
-                            "brakebias" => h.brake_bias = opt(v),
-                            "drivebias" => h.drive_bias = opt(v),
-                            "fdc" => h.front_drive[0] = opt(v),
-                            "fdp" => h.front_drive[1] = opt(v),
-                            "fdl" => h.front_drive[2] = opt(v),
-                            "fat" => h.front_drive[3] = opt(v),
-                            "dgf" => h.drive_grip_front = opt(v).unwrap_or(1.0),
-                            "dgr" => h.drive_grip_rear = opt(v).unwrap_or(1.0),
-                            _ if k.len() == 2 && k.starts_with('r') => {
-                                if let Ok(i) = k[1..].parse::<usize>()
-                                    && (1..=8).contains(&i)
-                                {
-                                    h.ratios[i - 1] = opt(v).unwrap_or(1.0);
-                                }
-                            }
-                            "camf" => setup.wheels.camber_front = opt(v).unwrap_or(0.0),
-                            "camr" => setup.wheels.camber_rear = opt(v).unwrap_or(0.0),
-                            "trkf" => setup.wheels.track_front = opt(v).unwrap_or(0.0),
-                            "trkr" => setup.wheels.track_rear = opt(v).unwrap_or(0.0),
-                            "trb" => h.traction_bias = opt(v),
-                            "lst" => h.low_speed_traction_loss = opt(v),
-                            "absb" => h.abs_bias = opt(v),
-                            "tuf" => h.travel_up_front = opt(v),
-                            "tur" => h.travel_up_rear = opt(v),
-                            "tdf" => h.travel_down_front = opt(v),
-                            "tdr" => h.travel_down_rear = opt(v),
-                            "coml" => h.com_long = opt(v),
-                            "comh" => h.com_height = opt(v),
-                            "ix" => h.inertia[0] = opt(v),
-                            "iy" => h.inertia[1] = opt(v),
-                            "iz" => h.inertia[2] = opt(v),
-                            "sup" => h.shift_up_delay = opt(v),
-                            "sdn" => h.shift_down_delay = opt(v),
-                            "vol" => setup.volume = opt(v).unwrap_or(0.0),
-                            "cam" => setup.cam = v.parse().unwrap_or(0).min(5),
-                            "engine" => setup.engine = u32::from_str_radix(v.trim_start_matches("0x"), 16).ok(),
-                            _ if k.starts_with("stance") => {
-                                if let (Ok(i), Ok(item)) =
-                                    (k[6..].parse::<usize>(), u32::from_str_radix(v.trim_start_matches("0x"), 16))
-                                    && i < setup.stance.len()
-                                {
-                                    setup.stance[i] = Some(item);
-                                }
-                            }
-                            _ => {}
+            let Some(model) = parts.next().and_then(parse_model) else { continue };
+            let setup = parse_setup(&mut parts);
+            st.saved.insert(model, setup);
+        }
+    }
+    load_presets(&mut st);
+    tracing::info!(
+        cars = st.saved.len(),
+        presets = st.presets.values().map(Vec::len).sum::<usize>(),
+        autoload = st.autoload,
+        autosave = st.autosave,
+        "horizon: saved tunes read"
+    );
+    st
+}
+
+fn parse_model(s: &str) -> Option<u64> {
+    u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()
+}
+
+/// Reads the fields of a `car` or `preset` line into a setup.
+fn parse_setup<'a>(parts: &mut impl Iterator<Item = &'a str>) -> Setup {
+    let mut setup = STOCK;
+    for kv in parts.by_ref() {
+        match kv.split_once('=') {
+            Some(("hp", v)) => setup.hp = v.parse().ok().filter(|h: &f32| *h > 0.0),
+            Some(("mult", v)) => setup.mult = v.parse().unwrap_or(1.0),
+            Some(("top", v)) => setup.top_add = v.parse().unwrap_or(0),
+            Some((k, v)) => {
+                let opt = |v: &str| v.parse::<f32>().ok().filter(|x| x.is_finite());
+                let h = &mut setup.h;
+                match k {
+                    // An older save: one grip multiplier for both axles.
+                    "grip" => {
+                        let x = opt(v).unwrap_or(1.0);
+                        h.grip_front = x;
+                        h.grip_rear = x;
+                    }
+                    "steer" => h.steer = opt(v).unwrap_or(1.0),
+                    "brake" => h.brake = opt(v).unwrap_or(1.0),
+                    "handbrake" => h.handbrake = opt(v).unwrap_or(1.0),
+                    "bmpf" => h.bump_front = opt(v).unwrap_or(1.0),
+                    "bmpr" => h.bump_rear = opt(v).unwrap_or(1.0),
+                    "rbnf" => h.rebound_front = opt(v).unwrap_or(1.0),
+                    "rbnr" => h.rebound_rear = opt(v).unwrap_or(1.0),
+                    // An older save: one damping multiplier for both channels of an axle.
+                    "dampf" => {
+                        let x = opt(v).unwrap_or(1.0);
+                        h.bump_front = x;
+                        h.rebound_front = x;
+                    }
+                    "dampr" => {
+                        let x = opt(v).unwrap_or(1.0);
+                        h.bump_rear = x;
+                        h.rebound_rear = x;
+                    }
+                    "spaf" => h.spring_a_front = opt(v).unwrap_or(1.0),
+                    "spar" => h.spring_a_rear = opt(v).unwrap_or(1.0),
+                    "spbf" => h.spring_b_front = opt(v).unwrap_or(1.0),
+                    "spbr" => h.spring_b_rear = opt(v).unwrap_or(1.0),
+                    // An older save: one multiplier for both axles.
+                    "spa" => {
+                        let x = opt(v).unwrap_or(1.0);
+                        h.spring_a_front = x;
+                        h.spring_a_rear = x;
+                    }
+                    "spb" => {
+                        let x = opt(v).unwrap_or(1.0);
+                        h.spring_b_front = x;
+                        h.spring_b_rear = x;
+                    }
+                    // An older save: one multiplier for both axles; the bias keys are dropped.
+                    "damping" => {
+                        let x = opt(v).unwrap_or(1.0);
+                        h.bump_front = x;
+                        h.bump_rear = x;
+                        h.rebound_front = x;
+                        h.rebound_rear = x;
+                    }
+                    "mass" => h.mass = opt(v).unwrap_or(1.0),
+                    "drag" => h.drag = opt(v).unwrap_or(1.0),
+                    "dff" => h.downforce_front = opt(v).unwrap_or(1.0),
+                    "dfr" => h.downforce_rear = opt(v).unwrap_or(1.0),
+                    // An older save: one number for the whole car's downforce.
+                    "downforce" => {
+                        let x = opt(v).unwrap_or(1.0);
+                        h.downforce_front = x;
+                        h.downforce_rear = x;
+                    }
+                    "gripf" => h.grip_front = opt(v).unwrap_or(1.0),
+                    "gripr" => h.grip_rear = opt(v).unwrap_or(1.0),
+                    // An older save: the whole box's ratio scaling, which the final drive now is.
+                    "gear" | "final" => h.final_drive = opt(v).unwrap_or(1.0),
+                    "brakebias" => h.brake_bias = opt(v),
+                    "drivebias" => h.drive_bias = opt(v),
+                    "fdc" => h.front_drive[0] = opt(v),
+                    "fdp" => h.front_drive[1] = opt(v),
+                    "fdl" => h.front_drive[2] = opt(v),
+                    "fat" => h.front_drive[3] = opt(v),
+                    "dgf" => h.drive_grip_front = opt(v).unwrap_or(1.0),
+                    "dgr" => h.drive_grip_rear = opt(v).unwrap_or(1.0),
+                    _ if k.len() == 2 && k.starts_with('r') => {
+                        if let Ok(i) = k[1..].parse::<usize>()
+                            && (1..=8).contains(&i)
+                        {
+                            h.ratios[i - 1] = opt(v).unwrap_or(1.0);
+                        }
+                    }
+                    _ if k.len() == 3 && k.starts_with("sr") => {
+                        if let Ok(i) = k[2..].parse::<usize>()
+                            && (1..=8).contains(&i)
+                        {
+                            h.shift_rpm[i - 1] = opt(v).unwrap_or(0.0);
+                        }
+                    }
+                    "camf" => setup.wheels.camber_front = opt(v).unwrap_or(0.0),
+                    "camr" => setup.wheels.camber_rear = opt(v).unwrap_or(0.0),
+                    "trkf" => setup.wheels.track_front = opt(v).unwrap_or(0.0),
+                    "trkr" => setup.wheels.track_rear = opt(v).unwrap_or(0.0),
+                    "trb" => h.traction_bias = opt(v),
+                    "lst" => h.low_speed_traction_loss = opt(v),
+                    "absb" => h.abs_bias = opt(v),
+                    "tuf" => h.travel_up_front = opt(v),
+                    "tur" => h.travel_up_rear = opt(v),
+                    "tdf" => h.travel_down_front = opt(v),
+                    "tdr" => h.travel_down_rear = opt(v),
+                    "coml" => h.com_long = opt(v),
+                    "comh" => h.com_height = opt(v),
+                    "ix" => h.inertia[0] = opt(v),
+                    "iy" => h.inertia[1] = opt(v),
+                    "iz" => h.inertia[2] = opt(v),
+                    "sup" => h.shift_up_delay = opt(v),
+                    "sdn" => h.shift_down_delay = opt(v),
+                    "vol" => setup.volume = opt(v).unwrap_or(0.0),
+                    "cam" => setup.cam = v.parse().unwrap_or(0).min(5),
+                    "engine" => setup.engine = u32::from_str_radix(v.trim_start_matches("0x"), 16).ok(),
+                    _ if k.starts_with("stance") => {
+                        if let (Ok(i), Ok(item)) =
+                            (k[6..].parse::<usize>(), u32::from_str_radix(v.trim_start_matches("0x"), 16))
+                            && i < setup.stance.len()
+                        {
+                            setup.stance[i] = Some(item);
                         }
                     }
                     _ => {}
                 }
             }
-            st.saved.insert(model, setup);
+            _ => {}
         }
     }
-    tracing::info!(cars = st.saved.len(), autoload = st.autoload, autosave = st.autosave, "horizon: saved tunes read");
-    st
+    setup
+}
+
+fn encode_name(name: &str) -> String {
+    name.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn decode_name(hex: &str) -> Option<String> {
+    let bytes = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect::<Option<Vec<u8>>>()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Trims a preset name, drops control characters and caps its length.
+fn clean_name(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).take(PRESET_NAME_MAX).collect::<String>().trim().to_owned()
+}
+
+/// A free name for a model's list: the asked one, or the first `name (2)`, `name (3)`...
+fn unique_name(existing: &[Preset], want: &str, skip: Option<usize>) -> String {
+    let base = clean_name(want);
+    let base = if base.is_empty() { "Preset".to_owned() } else { base };
+    let taken = |n: &str| existing.iter().enumerate().any(|(i, p)| Some(i) != skip && p.name.eq_ignore_ascii_case(n));
+    if !taken(&base) {
+        return base;
+    }
+    for k in 2..1000 {
+        let suffix = format!(" ({k})");
+        let room = PRESET_NAME_MAX.saturating_sub(suffix.chars().count());
+        let head: String = base.chars().take(room).collect();
+        let candidate = format!("{}{}", head.trim_end(), suffix);
+        if !taken(&candidate) {
+            return candidate;
+        }
+    }
+    base
+}
+
+fn parse_preset_line(line: &str) -> Option<(u64, Preset)> {
+    let line = line.split(" #").next().unwrap_or(line).trim();
+    let rest = line.strip_prefix("preset ")?;
+    let mut parts = rest.split_whitespace();
+    let model = parts.next().and_then(parse_model)?;
+    let mut name = None;
+    let mut fields = Vec::new();
+    for part in parts {
+        if name.is_none()
+            && let Some(hex) = part.strip_prefix("name=")
+        {
+            name = decode_name(hex).map(|n| clean_name(&n)).filter(|n| !n.is_empty());
+        } else {
+            fields.push(part);
+        }
+    }
+    let name = name?;
+    let setup = parse_setup(&mut fields.into_iter());
+    Some((model, Preset { name, setup }))
+}
+
+fn load_presets(st: &mut State) {
+    let Some(text) = presets_path().and_then(|p| std::fs::read_to_string(p).ok()) else { return };
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let Some((model, preset)) = parse_preset_line(line) else { continue };
+        let list = st.presets.entry(model).or_default();
+        if list.len() >= PRESET_MAX {
+            continue;
+        }
+        let name = unique_name(list, &preset.name, None);
+        list.push(Preset { name, setup: preset.setup });
+    }
 }
 
 fn write(st: &State) {
@@ -245,104 +379,135 @@ fn write(st: &State) {
         crate::lang::lang().code()
     );
     for (model, s) in &st.saved {
-        let hp = s.hp.map_or("-".to_owned(), |h| format!("{h:.0}"));
-        let h = &s.h;
-        let mut extra = format!(
-            " gripf={:.2} gripr={:.2} steer={:.2} brake={:.2} handbrake={:.2} bmpf={:.2} bmpr={:.2} rbnf={:.2} rbnr={:.2} spaf={:.2} spar={:.2} spbf={:.2} spbr={:.2} mass={:.2} dff={:.2} dfr={:.2} drag={:.2} final={:.2}",
-            h.grip_front, h.grip_rear, h.steer, h.brake, h.handbrake, h.bump_front, h.bump_rear,
-            h.rebound_front, h.rebound_rear, h.spring_a_front, h.spring_a_rear, h.spring_b_front,
-            h.spring_b_rear, h.mass, h.downforce_front, h.downforce_rear, h.drag, h.final_drive
-        );
-        for (i, k) in h.ratios.iter().enumerate() {
-            if (k - 1.0).abs() > 1e-3 {
-                extra += &format!(" r{}={k:.2}", i + 1);
-            }
-        }
-        if let Some(b) = h.brake_bias {
-            extra += &format!(" brakebias={b:.2}");
-        }
-        if let Some(b) = h.drive_bias {
-            extra += &format!(" drivebias={b:.2}");
-        }
-        if let Some(v) = h.front_drive[0] {
-            extra += &format!(" fdc={v:.2}");
-        }
-        if let Some(v) = h.front_drive[1] {
-            extra += &format!(" fdp={v:.2}");
-        }
-        if let Some(v) = h.front_drive[2] {
-            extra += &format!(" fdl={v:.2}");
-        }
-        if let Some(v) = h.front_drive[3] {
-            extra += &format!(" fat={v:.2}");
-        }
-        if (h.drive_grip_front - 1.0).abs() > 1e-3 {
-            extra += &format!(" dgf={:.2}", h.drive_grip_front);
-        }
-        if (h.drive_grip_rear - 1.0).abs() > 1e-3 {
-            extra += &format!(" dgr={:.2}", h.drive_grip_rear);
-        }
-        if let Some(v) = h.traction_bias {
-            extra += &format!(" trb={v:.3}");
-        }
-        if let Some(v) = h.low_speed_traction_loss {
-            extra += &format!(" lst={v:.3}");
-        }
-        if let Some(v) = h.abs_bias {
-            extra += &format!(" absb={v:.3}");
-        }
-        if let Some(v) = h.travel_up_front {
-            extra += &format!(" tuf={v:.1}");
-        }
-        if let Some(v) = h.travel_up_rear {
-            extra += &format!(" tur={v:.1}");
-        }
-        if let Some(v) = h.travel_down_front {
-            extra += &format!(" tdf={v:.1}");
-        }
-        if let Some(v) = h.travel_down_rear {
-            extra += &format!(" tdr={v:.1}");
-        }
-        if let Some(v) = h.com_long {
-            extra += &format!(" coml={v:.1}");
-        }
-        if let Some(v) = h.com_height {
-            extra += &format!(" comh={v:.1}");
-        }
-        for (k, v) in [("ix", h.inertia[0]), ("iy", h.inertia[1]), ("iz", h.inertia[2])] {
-            if let Some(v) = v {
-                extra += &format!(" {k}={v:.3}");
-            }
-        }
-        if let Some(v) = h.shift_up_delay {
-            extra += &format!(" sup={v:.0}");
-        }
-        if let Some(v) = h.shift_down_delay {
-            extra += &format!(" sdn={v:.0}");
-        }
-        let wh = &s.wheels;
-        extra += &format!(
-            " camf={:.1} camr={:.1} trkf={:.3} trkr={:.3} vol={:.0}",
-            wh.camber_front, wh.camber_rear, wh.track_front, wh.track_rear, s.volume
-        );
-        if s.cam > 0 {
-            extra += &format!(" cam={}", s.cam);
-        }
-        if let Some(e) = s.engine {
-            extra += &format!(" engine={e:#010x}");
-        }
-        for (i, item) in s.stance.iter().enumerate() {
-            if let Some(item) = item {
-                extra += &format!(" stance{i}={item:#010x}");
-            }
-        }
-        out += &format!("car {model:#018x} hp={hp} mult={:.2} top={}{extra} # {}\n", s.mult, s.top_add, car_name(*model));
+        out += &format!("car {model:#018x} {} # {}\n", setup_fields(s), car_name(*model));
     }
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Err(e) = std::fs::write(&path, out) {
         tracing::warn!(error = %e, "horizon: saved tunes not written");
+    }
+}
+
+/// The fields of a tune, shared by `tunes.txt`'s `car` lines and `presets.txt`'s `preset` lines.
+fn setup_fields(s: &Setup) -> String {
+    let hp = s.hp.map_or("-".to_owned(), |h| format!("{h:.0}"));
+    let h = &s.h;
+    let mut extra = format!(
+        " gripf={:.2} gripr={:.2} steer={:.2} brake={:.2} handbrake={:.2} bmpf={:.2} bmpr={:.2} rbnf={:.2} rbnr={:.2} spaf={:.2} spar={:.2} spbf={:.2} spbr={:.2} mass={:.2} dff={:.2} dfr={:.2} drag={:.2} final={:.2}",
+        h.grip_front, h.grip_rear, h.steer, h.brake, h.handbrake, h.bump_front, h.bump_rear,
+        h.rebound_front, h.rebound_rear, h.spring_a_front, h.spring_a_rear, h.spring_b_front,
+        h.spring_b_rear, h.mass, h.downforce_front, h.downforce_rear, h.drag, h.final_drive
+    );
+    for (i, k) in h.ratios.iter().enumerate() {
+        if (k - 1.0).abs() > 1e-3 {
+            extra += &format!(" r{}={k:.2}", i + 1);
+        }
+    }
+    for (i, rpm) in h.shift_rpm.iter().enumerate() {
+        if *rpm > 0.0 {
+            extra += &format!(" sr{}={rpm:.0}", i + 1);
+        }
+    }
+    if let Some(b) = h.brake_bias {
+        extra += &format!(" brakebias={b:.2}");
+    }
+    if let Some(b) = h.drive_bias {
+        extra += &format!(" drivebias={b:.2}");
+    }
+    if let Some(v) = h.front_drive[0] {
+        extra += &format!(" fdc={v:.2}");
+    }
+    if let Some(v) = h.front_drive[1] {
+        extra += &format!(" fdp={v:.2}");
+    }
+    if let Some(v) = h.front_drive[2] {
+        extra += &format!(" fdl={v:.2}");
+    }
+    if let Some(v) = h.front_drive[3] {
+        extra += &format!(" fat={v:.2}");
+    }
+    if (h.drive_grip_front - 1.0).abs() > 1e-3 {
+        extra += &format!(" dgf={:.2}", h.drive_grip_front);
+    }
+    if (h.drive_grip_rear - 1.0).abs() > 1e-3 {
+        extra += &format!(" dgr={:.2}", h.drive_grip_rear);
+    }
+    if let Some(v) = h.traction_bias {
+        extra += &format!(" trb={v:.3}");
+    }
+    if let Some(v) = h.low_speed_traction_loss {
+        extra += &format!(" lst={v:.3}");
+    }
+    if let Some(v) = h.abs_bias {
+        extra += &format!(" absb={v:.3}");
+    }
+    if let Some(v) = h.travel_up_front {
+        extra += &format!(" tuf={v:.1}");
+    }
+    if let Some(v) = h.travel_up_rear {
+        extra += &format!(" tur={v:.1}");
+    }
+    if let Some(v) = h.travel_down_front {
+        extra += &format!(" tdf={v:.1}");
+    }
+    if let Some(v) = h.travel_down_rear {
+        extra += &format!(" tdr={v:.1}");
+    }
+    if let Some(v) = h.com_long {
+        extra += &format!(" coml={v:.1}");
+    }
+    if let Some(v) = h.com_height {
+        extra += &format!(" comh={v:.1}");
+    }
+    for (k, v) in [("ix", h.inertia[0]), ("iy", h.inertia[1]), ("iz", h.inertia[2])] {
+        if let Some(v) = v {
+            extra += &format!(" {k}={v:.3}");
+        }
+    }
+    if let Some(v) = h.shift_up_delay {
+        extra += &format!(" sup={v:.0}");
+    }
+    if let Some(v) = h.shift_down_delay {
+        extra += &format!(" sdn={v:.0}");
+    }
+    let wh = &s.wheels;
+    extra += &format!(
+        " camf={:.1} camr={:.1} trkf={:.3} trkr={:.3} vol={:.0}",
+        wh.camber_front, wh.camber_rear, wh.track_front, wh.track_rear, s.volume
+    );
+    if s.cam > 0 {
+        extra += &format!(" cam={}", s.cam);
+    }
+    if let Some(e) = s.engine {
+        extra += &format!(" engine={e:#010x}");
+    }
+    for (i, item) in s.stance.iter().enumerate() {
+        if let Some(item) = item {
+            extra += &format!(" stance{i}={item:#010x}");
+        }
+    }
+    format!("hp={hp} mult={:.2} top={}{extra}", s.mult, s.top_add)
+}
+
+fn write_presets(st: &State) {
+    let Some(path) = presets_path() else { return };
+    let mut out = String::from("# HORIZON presets v1: one named tune a line, per car model\n");
+    for (model, list) in &st.presets {
+        for p in list {
+            out += &format!(
+                "preset {model:#018x} name={} {} # {}\n",
+                encode_name(&p.name),
+                setup_fields(&p.setup),
+                p.name.replace(['\n', '\r'], " ")
+            );
+        }
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&path, out) {
+        tracing::warn!(error = %e, "horizon: presets not written");
     }
 }
 
@@ -364,7 +529,131 @@ pub fn save_pending() {
         if st.dirty {
             save_now(st);
         }
+        if st.presets_dirty {
+            write_presets(st);
+            st.presets_dirty = false;
+            st.presets_dirty_at = None;
+        }
     });
+}
+
+fn current_model(st: &State) -> Option<u64> {
+    st.car.or_else(game::vehicle_model)
+}
+
+/// The presets saved for the car model the player is in, in save order.
+pub fn presets() -> Vec<PresetInfo> {
+    with(|st| {
+        let Some(model) = current_model(st) else { return Vec::new() };
+        st.presets
+            .get(&model)
+            .map(|list| list.iter().map(|p| PresetInfo { name: p.name.clone(), loaded: p.setup == st.setup }).collect())
+            .unwrap_or_default()
+    })
+}
+
+/// How many presets the current car model has.
+pub fn preset_count() -> usize {
+    with(|st| current_model(st).and_then(|m| st.presets.get(&m)).map_or(0, Vec::len))
+}
+
+/// The name of the preset the current tune matches, if any.
+pub fn matched_preset() -> Option<String> {
+    with(|st| {
+        let model = current_model(st)?;
+        st.presets.get(&model)?.iter().find(|p| p.setup == st.setup).map(|p| p.name.clone())
+    })
+}
+
+/// The default name for a new preset of the current car model (`Preset 1`, `Preset 2`, ...).
+pub fn next_preset_name() -> String {
+    with(|st| {
+        let list = current_model(st).and_then(|m| st.presets.get(&m)).map(Vec::as_slice).unwrap_or(&[]);
+        let base = fill(lang::t().p.default_name, &[&(list.len() + 1).to_string()]);
+        unique_name(list, &base, None)
+    })
+}
+
+/// Characters a preset name may be typed with in the menu.
+pub fn preset_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.')
+}
+
+/// Saves the current tune as a new preset for the current car model; the name it ended up with.
+pub fn save_preset(name: &str) -> Option<String> {
+    with(|st| {
+        let model = current_model(st)?;
+        let setup = st.setup;
+        let list = st.presets.entry(model).or_default();
+        if list.len() >= PRESET_MAX {
+            return None;
+        }
+        let name = unique_name(list, name, None);
+        list.push(Preset { name: name.clone(), setup });
+        st.presets_dirty = true;
+        st.presets_dirty_at = Some(Instant::now());
+        Some(name)
+    })
+}
+
+/// Loads a preset of the current car model into the current tune, and applies it to the car.
+pub fn load_preset(index: usize) -> Option<String> {
+    with(|st| {
+        let model = current_model(st)?;
+        let p = st.presets.get(&model)?.get(index)?.clone();
+        st.setup = p.setup;
+        st.pushed = None;
+        st.saved.insert(model, st.setup);
+        st.dirty = true;
+        st.dirty_at = Some(Instant::now());
+        push(st);
+        tracing::info!(preset = %p.name, "horizon: preset loaded");
+        Some(p.name)
+    })
+}
+
+/// Overwrites a preset with the current tune.
+pub fn overwrite_preset(index: usize) -> Option<String> {
+    with(|st| {
+        let model = current_model(st)?;
+        let setup = st.setup;
+        let list = st.presets.get_mut(&model)?;
+        let p = list.get_mut(index)?;
+        p.setup = setup;
+        let name = p.name.clone();
+        st.presets_dirty = true;
+        st.presets_dirty_at = Some(Instant::now());
+        Some(name)
+    })
+}
+
+/// Renames a preset; the name it ended up with (unique within the model).
+pub fn rename_preset(index: usize, name: &str) -> Option<String> {
+    with(|st| {
+        let model = current_model(st)?;
+        let list = st.presets.get_mut(&model)?;
+        list.get(index)?;
+        let name = unique_name(list, name, Some(index));
+        list[index].name = name.clone();
+        st.presets_dirty = true;
+        st.presets_dirty_at = Some(Instant::now());
+        Some(name)
+    })
+}
+
+/// Deletes a preset; the name it had.
+pub fn delete_preset(index: usize) -> Option<String> {
+    with(|st| {
+        let model = current_model(st)?;
+        let list = st.presets.get_mut(&model)?;
+        if index >= list.len() {
+            return None;
+        }
+        let p = list.remove(index);
+        st.presets_dirty = true;
+        st.presets_dirty_at = Some(Instant::now());
+        Some(p.name)
+    })
 }
 
 /// The car's name: its model key (the menu lists no makes or models).
@@ -472,6 +761,11 @@ pub fn tick() {
         // The tunes go to disk once the edits have settled.
         if st.dirty && st.dirty_at.is_some_and(|at| at.elapsed() >= SAVE_AFTER) {
             save_now(st);
+        }
+        if st.presets_dirty && st.presets_dirty_at.is_some_and(|at| at.elapsed() >= SAVE_AFTER) {
+            write_presets(st);
+            st.presets_dirty = false;
+            st.presets_dirty_at = None;
         }
         if car.is_none() || car == st.car {
             // The stock reading may come after the car did: the multiplier follows it.
@@ -647,6 +941,8 @@ pub enum HRow {
     FinalDrive,
     /// A forward gear's ratio multiplier: 0 is the first gear.
     Gear(usize),
+    /// A forward gear's up-shift engine speed, RPM: 0 is the first gear (0 in the tune: the car's own).
+    ShiftRpm(usize),
     TractionBias,
     LowSpeedTraction,
     TravelUpFront,
@@ -701,6 +997,7 @@ impl HRow {
             HRow::Drag => t.h_drag.to_owned(),
             HRow::FinalDrive => t.h_final_drive.to_owned(),
             HRow::Gear(i) => fill(t.h_gear, &[&(i + 1).to_string()]),
+            HRow::ShiftRpm(i) => fill(t.h_shift_rpm, &[&(i + 1).to_string()]),
             HRow::TractionBias => t.h_traction_bias.to_owned(),
             HRow::LowSpeedTraction => t.h_low_speed_traction.to_owned(),
             HRow::ComLong => t.h_com_long.to_owned(),
@@ -736,7 +1033,7 @@ pub fn step_handling(row: HRow, up: bool) {
         change(|s| apply_preset(next, &mut s.h));
         return;
     }
-    let gears = own.gears as usize;
+    let gears = (own.gears as usize).min(8);
     change(|s| {
         let h = &mut s.h;
         let stance = &mut s.stance;
@@ -775,8 +1072,44 @@ pub fn step_handling(row: HRow, up: bool) {
             HRow::DownforceRear => step_mult(&mut h.downforce_rear, up, 0.1, 0.0, 5.0),
             HRow::Drag => step_mult(&mut h.drag, up, 0.5, 0.0, 30.0),
             HRow::FinalDrive => step_mult(&mut h.final_drive, up, 0.05, 0.6, 1.6),
-            // A gear the car does not have is left alone.
-            HRow::Gear(i) if i < gears => step_mult(&mut h.ratios[i], up, 0.02, 0.5, 2.0),
+            // A gear the car does not have is left alone. Higher gears stay at or below the gear before
+            // them, so the ratios remain in descending order however the rows are stepped.
+            HRow::Gear(i) if i < gears => {
+                let base = own.ratios[i];
+                step_mult(&mut h.ratios[i], up, 0.02, 0.5, 2.0);
+                if base > 0.05 && own.ratios[..gears].iter().all(|&r| r > 0.05) {
+                    let mut k = h.ratios[i];
+                    if i > 0 {
+                        let upper = own.ratios[i - 1] * h.ratios[i - 1] / base;
+                        if upper > 0.0 {
+                            k = k.min(upper);
+                        }
+                    }
+                    if i + 1 < gears {
+                        let lower = own.ratios[i + 1] * h.ratios[i + 1] / base;
+                        if lower > 0.0 {
+                            k = k.max(lower);
+                        }
+                    }
+                    h.ratios[i] = k.clamp(0.5, 2.0);
+                }
+            }
+            // The top gear has no gear above it, so the game gives it no up-shift entry: its own value is
+            // the engine's top speed, and a value set here still shapes its chart line.
+            HRow::ShiftRpm(i) if i < gears => {
+                let own_rpm = if own.shift_rpm[i] > 0.0 {
+                    own.shift_rpm[i]
+                } else if own.shift_top > 1000.0 {
+                    own.shift_top
+                } else {
+                    7000.0
+                };
+                let cur = if h.shift_rpm[i] > 0.0 { h.shift_rpm[i] } else { own_rpm };
+                let hi = if own.shift_top > 1000.0 { own.shift_top } else { 12000.0 };
+                let step = 100.0;
+                let next = (((cur + if up { step } else { -step }) / step).round() * step).clamp(1000.0, hi);
+                h.shift_rpm[i] = if (next - own_rpm).abs() < step / 2.0 { 0.0 } else { next };
+            }
             HRow::TractionBias => step_opt(&mut h.traction_bias, own.traction_bias, up, 0.02),
             HRow::LowSpeedTraction => step_abs(&mut h.low_speed_traction_loss, own.low_speed_traction_loss, up, 0.05, 0.0, 3.0),
             HRow::TravelUpFront => step_abs(&mut h.travel_up_front, own.travel_up_cm[0], up, 0.5, 1.0, 60.0),
@@ -791,7 +1124,7 @@ pub fn step_handling(row: HRow, up: bool) {
             HRow::InertiaX => step_abs(&mut h.inertia[0], own.inertia[0], up, 0.05, 0.1, 5.0),
             HRow::InertiaY => step_abs(&mut h.inertia[1], own.inertia[1], up, 0.05, 0.1, 5.0),
             HRow::InertiaZ => step_abs(&mut h.inertia[2], own.inertia[2], up, 0.05, 0.1, 5.0),
-            HRow::Gear(_) | HRow::DrivePreset => {}
+            HRow::Gear(_) | HRow::ShiftRpm(_) | HRow::DrivePreset => {}
         }
     });
 }
@@ -1099,6 +1432,28 @@ pub fn handling_text(row: HRow, s: &Setup) -> (String, bool, f32) {
             };
             (text, (k - 1.0).abs() > 1e-3, share(k, 0.5, 2.0))
         }
+        HRow::ShiftRpm(i) => {
+            let Some(o) = own else { return (t.get_in_a_car.to_owned(), false, -1.0) };
+            if o.gears as usize <= i {
+                return (t.na.to_owned(), false, -1.0);
+            }
+            let stock = if o.shift_rpm[i] > 0.0 {
+                o.shift_rpm[i]
+            } else if o.shift_top > 1000.0 {
+                o.shift_top
+            } else {
+                return (t.no_gearbox_yet.to_owned(), false, -1.0);
+            };
+            let set = h.shift_rpm[i];
+            let now = if set > 0.0 { set } else { stock };
+            let text = if set > 0.0 {
+                format!("{stock:.0}  >  {now:.0} RPM")
+            } else {
+                format!("{stock:.0} RPM")
+            };
+            let hi = if o.shift_top > 1000.0 { o.shift_top.max(1000.0) } else { 12000.0 };
+            (text, set > 0.0, share(now, 1000.0, hi))
+        }
     }
 }
 
@@ -1197,4 +1552,69 @@ pub fn step_cam(up: bool) {
 pub fn cam_text(s: &Setup) -> (String, bool, f32) {
     let t = lang::t();
     (t.cam[s.cam.min(5) as usize].to_owned(), s.cam > 0, s.cam as f32 / 5.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_setup_round_trips_through_the_saved_fields() {
+        let mut s = STOCK;
+        s.hp = Some(450.0);
+        s.mult = 1.25;
+        s.top_add = 20;
+        s.h.grip_front = 1.15;
+        s.h.grip_rear = 0.85;
+        s.h.drive_bias = Some(0.65);
+        s.h.final_drive = 0.8;
+        s.h.ratios[0] = 1.2;
+        s.h.shift_rpm[0] = 5600.0;
+        s.h.traction_bias = Some(0.4);
+        s.h.low_speed_traction_loss = Some(0.5);
+        s.h.abs_bias = Some(0.6);
+        s.h.travel_up_front = Some(12.0);
+        s.h.com_long = Some(-3.0);
+        s.h.inertia[0] = Some(1.2);
+        s.h.shift_up_delay = Some(120.0);
+        s.wheels.camber_front = -2.5;
+        s.wheels.track_front = 0.015;
+        s.volume = 3.0;
+        s.engine = Some(0x1234_abcd);
+        s.cam = 2;
+        s.stance[7] = Some(0x5dab_d1fe);
+        let line = setup_fields(&s);
+        let parsed = parse_setup(&mut line.split_whitespace());
+        assert_eq!(parsed, s);
+    }
+
+    #[test]
+    fn preset_names_encode_and_stay_unique() {
+        let name = "Stage 1 - Grip";
+        assert_eq!(decode_name(&encode_name(name)).as_deref(), Some(name));
+        let list = vec![
+            Preset { name: "Stage 1".to_owned(), setup: STOCK },
+            Preset { name: "stage 1 (2)".to_owned(), setup: STOCK },
+        ];
+        assert_eq!(unique_name(&list, "stage 1", None), "stage 1 (3)");
+        assert_eq!(unique_name(&list, "stage 1", Some(0)), "stage 1");
+        assert_eq!(unique_name(&list, "stage 1", Some(1)), "stage 1 (2)");
+        assert_eq!(clean_name("  a\nb  "), "ab");
+        assert_eq!(clean_name(&"x".repeat(100)).chars().count(), PRESET_NAME_MAX);
+    }
+
+    #[test]
+    fn a_preset_line_round_trips() {
+        let model = 0x4892_be1f_9e76_de37u64;
+        let mut s = STOCK;
+        s.hp = Some(450.0);
+        s.h.shift_up_delay = Some(120.0);
+        s.h.final_drive = 0.8;
+        s.stance[7] = Some(0x5dab_d1fe);
+        let line = format!("preset {model:#018x} name={} {} # {}\n", encode_name("Stage 1"), setup_fields(&s), "Stage 1");
+        let (got_model, preset) = parse_preset_line(&line).expect("parsed");
+        assert_eq!(got_model, model);
+        assert_eq!(preset.name, "Stage 1");
+        assert_eq!(preset.setup, s);
+    }
 }
