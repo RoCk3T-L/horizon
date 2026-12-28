@@ -145,6 +145,11 @@ fn load() -> State {
             {
                 crate::lang::set(l);
             }
+        } else if let Some(v) = line.strip_prefix("speedo=") {
+            // Written by the menu's Settings row; a missing or unknown value stays Analogue.
+            if let Some(style) = crate::speedo::Style::from_code(v.trim()) {
+                crate::speedo::set_style(style);
+            }
         } else if let Some(rest) = line.strip_prefix("car ") {
             let mut parts = rest.split_whitespace();
             let Some(model) = parts.next().and_then(parse_model) else { continue };
@@ -255,13 +260,7 @@ fn parse_setup<'a>(parts: &mut impl Iterator<Item = &'a str>) -> Setup {
                             h.ratios[i - 1] = opt(v).unwrap_or(1.0);
                         }
                     }
-                    _ if k.len() == 3 && k.starts_with("sr") => {
-                        if let Ok(i) = k[2..].parse::<usize>()
-                            && (1..=8).contains(&i)
-                        {
-                            h.shift_rpm[i - 1] = opt(v).unwrap_or(0.0);
-                        }
-                    }
+                    "shiftpoint" => h.shift_point = opt(v),
                     "camf" => setup.wheels.camber_front = opt(v).unwrap_or(0.0),
                     "camr" => setup.wheels.camber_rear = opt(v).unwrap_or(0.0),
                     "trkf" => setup.wheels.track_front = opt(v).unwrap_or(0.0),
@@ -372,11 +371,12 @@ fn write(st: &State) {
     let Some(path) = path() else { return };
     let mut out = String::from("# HORIZON saved tunes: one car model a line (hp: engine power asked; top: mph added)\n");
     out += &format!(
-        "autoload={}\nautosave={}\nsmoke={}\nlang={}\n",
+        "autoload={}\nautosave={}\nsmoke={}\nlang={}\nspeedo={}\n",
         u8::from(st.autoload),
         u8::from(st.autosave),
         crate::bench_route::smoke::level(),
-        crate::lang::lang().code()
+        crate::lang::lang().code(),
+        crate::speedo::style().code()
     );
     for (model, s) in &st.saved {
         out += &format!("car {model:#018x} {} # {}\n", setup_fields(s), car_name(*model));
@@ -404,10 +404,8 @@ fn setup_fields(s: &Setup) -> String {
             extra += &format!(" r{}={k:.2}", i + 1);
         }
     }
-    for (i, rpm) in h.shift_rpm.iter().enumerate() {
-        if *rpm > 0.0 {
-            extra += &format!(" sr{}={rpm:.0}", i + 1);
-        }
+    if let Some(rpm) = h.shift_point {
+        extra += &format!(" shiftpoint={rpm:.0}");
     }
     if let Some(b) = h.brake_bias {
         extra += &format!(" brakebias={b:.2}");
@@ -552,16 +550,17 @@ pub fn presets() -> Vec<PresetInfo> {
     })
 }
 
-/// How many presets the current car model has.
-pub fn preset_count() -> usize {
-    with(|st| current_model(st).and_then(|m| st.presets.get(&m)).map_or(0, Vec::len))
-}
-
-/// The name of the preset the current tune matches, if any.
-pub fn matched_preset() -> Option<String> {
+/// What the presets row shows: the name of the preset the current tune matches, else the stock label
+/// when the tune is the car's own, else the modified label.
+pub fn preset_row_text() -> String {
     with(|st| {
-        let model = current_model(st)?;
-        st.presets.get(&model)?.iter().find(|p| p.setup == st.setup).map(|p| p.name.clone())
+        if let Some(model) = current_model(st)
+            && let Some(p) = st.presets.get(&model).and_then(|list| list.iter().find(|p| p.setup == st.setup))
+        {
+            return p.name.clone();
+        }
+        let t = lang::t();
+        if st.setup == STOCK { t.stock.to_owned() } else { t.p.modified.to_owned() }
     })
 }
 
@@ -830,6 +829,17 @@ pub fn set_language(l: crate::lang::Lang) {
     });
 }
 
+/// Steps the speedometer style (Analogue -> Digital -> Off), and keeps it in the tunes file.
+pub fn step_speedometer(up: bool) {
+    // Reads the file first (its saved style included), so the pick made here wins.
+    with(|st| {
+        let next = crate::speedo::style().cycle(up);
+        crate::speedo::set_style(next);
+        st.dirty = true;
+        st.dirty_at = Some(Instant::now());
+    });
+}
+
 /// Changes the tune; auto-saved for this car when auto-save is on.
 pub fn change(f: impl FnOnce(&mut Setup)) {
     with(|st| {
@@ -941,8 +951,8 @@ pub enum HRow {
     FinalDrive,
     /// A forward gear's ratio multiplier: 0 is the first gear.
     Gear(usize),
-    /// A forward gear's up-shift engine speed, RPM: 0 is the first gear (0 in the tune: the car's own).
-    ShiftRpm(usize),
+    /// The engine speed the gearbox shifts up at, RPM (the car's own when unset).
+    ShiftPoint,
     TractionBias,
     LowSpeedTraction,
     TravelUpFront,
@@ -997,7 +1007,7 @@ impl HRow {
             HRow::Drag => t.h_drag.to_owned(),
             HRow::FinalDrive => t.h_final_drive.to_owned(),
             HRow::Gear(i) => fill(t.h_gear, &[&(i + 1).to_string()]),
-            HRow::ShiftRpm(i) => fill(t.h_shift_rpm, &[&(i + 1).to_string()]),
+            HRow::ShiftPoint => t.h_shift_rpm.to_owned(),
             HRow::TractionBias => t.h_traction_bias.to_owned(),
             HRow::LowSpeedTraction => t.h_low_speed_traction.to_owned(),
             HRow::ComLong => t.h_com_long.to_owned(),
@@ -1018,9 +1028,7 @@ fn step_mult(v: &mut f32, up: bool, step: f32, lo: f32, hi: f32) {
 }
 
 fn step_opt(v: &mut Option<f32>, own: f32, up: bool, step: f32) {
-    let now = v.unwrap_or(own);
-    let next = (((now + if up { step } else { -step }) / step).round() * step).clamp(0.0, 1.0);
-    *v = if (next - own).abs() < step / 2.0 { None } else { Some(next) };
+    step_abs(v, own, up, step, 0.0, 1.0);
 }
 
 /// One step of a handling row.
@@ -1094,21 +1102,11 @@ pub fn step_handling(row: HRow, up: bool) {
                     h.ratios[i] = k.clamp(0.5, 2.0);
                 }
             }
-            // The top gear has no gear above it, so the game gives it no up-shift entry: its own value is
-            // the engine's top speed, and a value set here still shapes its chart line.
-            HRow::ShiftRpm(i) if i < gears => {
-                let own_rpm = if own.shift_rpm[i] > 0.0 {
-                    own.shift_rpm[i]
-                } else if own.shift_top > 1000.0 {
-                    own.shift_top
-                } else {
-                    7000.0
-                };
-                let cur = if h.shift_rpm[i] > 0.0 { h.shift_rpm[i] } else { own_rpm };
-                let hi = if own.shift_top > 1000.0 { own.shift_top } else { 12000.0 };
-                let step = 100.0;
-                let next = (((cur + if up { step } else { -step }) / step).round() * step).clamp(1000.0, hi);
-                h.shift_rpm[i] = if (next - own_rpm).abs() < step / 2.0 { 0.0 } else { next };
+            HRow::ShiftPoint => {
+                let redline = if own.redline > 1000.0 { own.redline } else { 7000.0 };
+                let (lo, hi) = handling::shift_point_bounds(redline);
+                let stock = if own.shift_point > 0.0 { own.shift_point.clamp(lo, hi) } else { (0.9 * redline).clamp(lo, hi) };
+                step_abs(&mut h.shift_point, stock, up, 100.0, lo, hi);
             }
             HRow::TractionBias => step_opt(&mut h.traction_bias, own.traction_bias, up, 0.02),
             HRow::LowSpeedTraction => step_abs(&mut h.low_speed_traction_loss, own.low_speed_traction_loss, up, 0.05, 0.0, 3.0),
@@ -1116,25 +1114,49 @@ pub fn step_handling(row: HRow, up: bool) {
             HRow::TravelUpRear => step_abs(&mut h.travel_up_rear, own.travel_up_cm[1], up, 0.5, 1.0, 60.0),
             HRow::TravelDownFront => step_abs(&mut h.travel_down_front, own.travel_down_cm[0], up, 0.5, -60.0, -0.5),
             HRow::TravelDownRear => step_abs(&mut h.travel_down_rear, own.travel_down_cm[1], up, 0.5, -60.0, -0.5),
-            HRow::ComLong => step_abs(&mut h.com_long, own.com_long_cm, up, 0.5, -100.0, 100.0),
-            HRow::ComHeight => step_abs(&mut h.com_height, own.com_height_cm, up, 0.5, -100.0, 100.0),
+            HRow::ComLong => step_abs(&mut h.com_long, own.com_long_cm, up, 1.0, -100.0, 100.0),
+            HRow::ComHeight => step_abs(&mut h.com_height, own.com_height_cm, up, 1.0, -100.0, 100.0),
             HRow::AbsBias => step_opt(&mut h.abs_bias, own.abs_bias, up, 0.02),
             HRow::ShiftUp => step_abs(&mut h.shift_up_delay, own.shift_up_ms, up, 10.0, 0.0, 1000.0),
             HRow::ShiftDown => step_abs(&mut h.shift_down_delay, own.shift_down_ms, up, 10.0, 0.0, 1000.0),
             HRow::InertiaX => step_abs(&mut h.inertia[0], own.inertia[0], up, 0.05, 0.1, 5.0),
             HRow::InertiaY => step_abs(&mut h.inertia[1], own.inertia[1], up, 0.05, 0.1, 5.0),
             HRow::InertiaZ => step_abs(&mut h.inertia[2], own.inertia[2], up, 0.05, 0.1, 5.0),
-            HRow::Gear(_) | HRow::ShiftRpm(_) | HRow::DrivePreset => {}
+            HRow::Gear(_) | HRow::DrivePreset => {}
         }
     });
 }
 
-/// A step of a value the game keeps as it is (not a multiplier of the car's own), back on the car's own
-/// when the step reaches it.
+/// A step of a value the game keeps as it is (not a multiplier of the car's own), on a grid of `step`
+/// multiples, back on the car's own when the step crosses it or lands within half a step of it. That
+/// also covers an own value sitting exactly halfway between two grid points (e.g. 15.5 cm on a 1 cm
+/// grid), which used to leave both neighbours off stock so the own value could never be reached again.
 fn step_abs(v: &mut Option<f32>, own: f32, up: bool, step: f32, lo: f32, hi: f32) {
-    let now = v.unwrap_or(own);
-    let next = (((now + if up { step } else { -step }) / step).round() * step).clamp(lo, hi);
-    *v = if (next - own).abs() < step / 2.0 { None } else { Some(next) };
+    let dir = if up { 1.0 } else { -1.0 };
+    let next = match *v {
+        None => {
+            // Off the own value: the nearest grid point that way, skipping points strictly inside the
+            // half-step zone so the first step is a full one.
+            let mut g = if up { (own / step).ceil() * step } else { (own / step).floor() * step };
+            if (g - own).abs() < 1e-4 {
+                g += dir * step;
+            }
+            while (g - own).abs() < step / 2.0 - 1e-4 {
+                g += dir * step;
+            }
+            g.clamp(lo, hi)
+        }
+        Some(now) => {
+            let g = (((now + dir * step) / step).round() * step).clamp(lo, hi);
+            let crosses = (now - own) * (g - own) <= 0.0;
+            if crosses || (g - own).abs() < step / 2.0 - 1e-4 {
+                *v = None;
+                return;
+            }
+            g
+        }
+    };
+    *v = if (next - own).abs() < 1e-4 { None } else { Some(next) };
 }
 
 /// The drive preset the current values match (0: the car's own, 1: rear, 2: all wheels, 3: front, 4: values
@@ -1432,27 +1454,19 @@ pub fn handling_text(row: HRow, s: &Setup) -> (String, bool, f32) {
             };
             (text, (k - 1.0).abs() > 1e-3, share(k, 0.5, 2.0))
         }
-        HRow::ShiftRpm(i) => {
+        HRow::ShiftPoint => {
             let Some(o) = own else { return (t.get_in_a_car.to_owned(), false, -1.0) };
-            if o.gears as usize <= i {
-                return (t.na.to_owned(), false, -1.0);
-            }
-            let stock = if o.shift_rpm[i] > 0.0 {
-                o.shift_rpm[i]
-            } else if o.shift_top > 1000.0 {
-                o.shift_top
-            } else {
-                return (t.no_gearbox_yet.to_owned(), false, -1.0);
-            };
-            let set = h.shift_rpm[i];
-            let now = if set > 0.0 { set } else { stock };
-            let text = if set > 0.0 {
+            let redline = if o.redline > 1000.0 { o.redline } else { 7000.0 };
+            let (lo, hi) = handling::shift_point_bounds(redline);
+            let stock = if o.shift_point > 0.0 { o.shift_point.clamp(lo, hi) } else { (0.9 * redline).clamp(lo, hi) };
+            let set = h.shift_point;
+            let now = set.unwrap_or(stock);
+            let text = if set.is_some() {
                 format!("{stock:.0}  >  {now:.0} RPM")
             } else {
                 format!("{stock:.0} RPM")
             };
-            let hi = if o.shift_top > 1000.0 { o.shift_top.max(1000.0) } else { 12000.0 };
-            (text, set > 0.0, share(now, 1000.0, hi))
+            (text, set.is_some(), share(now, lo, hi))
         }
     }
 }
@@ -1559,6 +1573,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_own_value_between_grid_points_is_reachable_again() {
+        // Stock 15.5 cm on a 1 cm grid: the grid neighbours 15 and 16 are half a step away and step
+        // back to stock, so the stock value is not left unreachable.
+        let mut v = None;
+        step_abs(&mut v, 15.5, true, 1.0, -100.0, 100.0);
+        assert_eq!(v, Some(16.0));
+        step_abs(&mut v, 15.5, true, 1.0, -100.0, 100.0);
+        assert_eq!(v, Some(17.0));
+        step_abs(&mut v, 15.5, false, 1.0, -100.0, 100.0);
+        assert_eq!(v, Some(16.0));
+        step_abs(&mut v, 15.5, false, 1.0, -100.0, 100.0);
+        assert_eq!(v, None);
+        step_abs(&mut v, 15.5, false, 1.0, -100.0, 100.0);
+        assert_eq!(v, Some(15.0));
+        step_abs(&mut v, 15.5, true, 1.0, -100.0, 100.0);
+        assert_eq!(v, None);
+        // An aligned stock keeps its grid and steps back to stock.
+        let mut w = None;
+        step_abs(&mut w, 0.7, true, 0.05, 0.0, 3.0);
+        assert!((w.unwrap() - 0.75).abs() < 1e-4);
+        step_abs(&mut w, 0.7, false, 0.05, 0.0, 3.0);
+        assert_eq!(w, None);
+        step_abs(&mut w, 0.7, false, 0.05, 0.0, 3.0);
+        assert!((w.unwrap() - 0.65).abs() < 1e-4);
+        // A stock strictly inside the half-step zone still steps a full step and comes back.
+        let mut b = None;
+        step_abs(&mut b, 0.62, true, 0.05, 0.0, 1.0);
+        assert!((b.unwrap() - 0.65).abs() < 1e-4);
+        step_abs(&mut b, 0.62, false, 0.05, 0.0, 1.0);
+        assert_eq!(b, None);
+        step_abs(&mut b, 0.62, false, 0.05, 0.0, 1.0);
+        assert!((b.unwrap() - 0.55).abs() < 1e-4);
+    }
+
+    #[test]
     fn a_setup_round_trips_through_the_saved_fields() {
         let mut s = STOCK;
         s.hp = Some(450.0);
@@ -1569,7 +1618,7 @@ mod tests {
         s.h.drive_bias = Some(0.65);
         s.h.final_drive = 0.8;
         s.h.ratios[0] = 1.2;
-        s.h.shift_rpm[0] = 5600.0;
+        s.h.shift_point = Some(5600.0);
         s.h.traction_bias = Some(0.4);
         s.h.low_speed_traction_loss = Some(0.5);
         s.h.abs_bias = Some(0.6);

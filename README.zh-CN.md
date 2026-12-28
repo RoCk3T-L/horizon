@@ -4,6 +4,8 @@
 
 GTA VI 的载具调校菜单，以独立 ASI 插件形式运行。
 
+> **非官方模组**：Horizon 是免费的非官方离线单人模组，与 Rockstar Games、Take-Two Interactive 及 Microsoft Corporation 均无任何隶属、背书或赞助关系。Grand Theft Auto、GTA 与 GTA VI 是 Take-Two Interactive 的商标；Forza Horizon 是 Microsoft Corporation 的商标。本项目不包含任何游戏文件或游戏素材。
+
 游戏中按 **F4** 打开调校界面，实时修改当前驾驶载具的动力、极速、操控、姿态与引擎声音，并按车型保存调校方案。按键可配置：设置 `HORIZON_MENU_KEY` 可换成其他键。
 
 最后一个分区 **设置** 可在游戏运行中切换界面语言（英文、简体中文、俄语、德语、法语、西班牙语、巴西葡语），选择会记入调校存档，下次启动沿用。
@@ -99,8 +101,25 @@ cargo build --release
 - `title` — 在进程内定位游戏映像，不依赖 loader 传入
 - `input` — 低级键盘钩子，替代 layer 的 gameinput 钩子
 - `overlay` — 在 layer 的交换链上叠绘
+- `speedo` — 速度表 HUD（Analog / Digital 布局，风格参考 Forza Horizon 系列）
 
-游戏中定位原生函数处理器的思路参考 **ViceHook**（MIT）。
+REDLINE 本身也建立在此前社区工作的基础上，同样向这些作者致谢：
+
+- **larp** 与 **VIctory**，作者 Marvisak 及贡献者（GPL-3.0-or-later）— REDLINE 的基础
+- **Menyoo DX12**（Menyoo for GTA VI，[joeplenty/menyoo-dx12](https://github.com/joeplenty/menyoo-dx12)，MIT）— 该 build 部分车辆函数与偏移的参考资料
+- **OpenVI**、**SixNG**、**SparkIV** — 游戏数据研究
+- **Fira Sans Condensed**、**Archivo**、**Noto Sans** 与 **Noto Sans SC**（SIL Open Font License 1.1）— 界面字体，已烘焙进字形图集
+
+其他提供过帮助的开源项目：
+
+- **ViceHook**（[0x000NULL/vicehook](https://github.com/0x000NULL/vicehook)，MIT）— 游戏中定位原生函数处理器的思路
+- **Kerosene**（[ACDevkit/Kerosene](https://github.com/ACDevkit/Kerosene)，MIT）— 车辆组件与调校字段的参考资料
+- **VISE**（[letilav0/VISE](https://github.com/letilav0/VISE)，MIT）— 速度表的可见性原生函数与游戏状态检测
+- **Manual 6**（[jackonick/Manual-6](https://github.com/jackonick/Manual-6)，GPL-3.0-or-later）— 仅当宿主层提供其变速箱钩子时才读取原厂马力；本独立插件不包含该钩子，因此功率项会退回倍率模式
+
+Horizon 与 Microsoft Corporation 无隶属或背书关系。Forza Horizon 是 Microsoft Corporation 的商标；速度表布局参考了 Forza Horizon 的 HUD，但使用本项目自绘的材质与上述字体实现。
+
+第三方许可全文见 [THIRD-PARTY.md](THIRD-PARTY.md)。
 
 ## 许可
 

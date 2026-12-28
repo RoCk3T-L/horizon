@@ -23,6 +23,7 @@ mod manual_gearbox;
 mod overlay;
 mod horizon_tune;
 mod settings;
+mod speedo;
 mod title;
 mod vehmenu;
 

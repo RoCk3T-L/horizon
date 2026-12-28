@@ -22,10 +22,10 @@ use metrics::{ATLAS_H, ATLAS_W, EM, GLYPHS, Glyph};
 
 const VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fui_vs.dxil"));
 const PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fui_ps.dxil"));
-const ATLAS: &[u8] = include_bytes!("fui/atlas.r8");
+const ATLAS_PACKED: &[u8] = include_bytes!("fui/atlas.lz4");
 const CONSTANTS: u32 = 8;
-/// An item's bytes in the list the shader reads (20 floats).
-const ITEM: u64 = 80;
+/// An item's bytes in the list the shader reads (24 floats).
+const ITEM: u64 = 96;
 /// The lists: one a (allocator, list) pair of the overlay's, each this many items at most. A pair is handed
 /// a frame again only once its fence has completed, so a list is never written while the GPU may read it.
 pub(crate) const TURNS: usize = 16;
@@ -38,6 +38,9 @@ pub enum Face {
     Text,
     /// Extra bold italic: titles and numbers.
     Title,
+    /// Condensed oblique: the speedometer's HUD digits and letters (Archivo Italic, with the 1 and
+    /// 4 from Noto Sans Italic).
+    Hud,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +58,16 @@ pub enum Item {
     Box { x: f32, y: f32, w: f32, h: f32, slant: f32, top: [f32; 4], bottom: [f32; 4] },
     /// Text standing on the baseline at y, `size` units to the em, aligned on x.
     Text { x: f32, y: f32, size: f32, face: Face, align: Align, colour: [f32; 4], text: String },
+    /// Text as [`Item::Text`], squeezed horizontally by `squeeze` (the HUD's tall condensed digits).
+    TextFit { x: f32, y: f32, size: f32, face: Face, align: Align, colour: [f32; 4], text: String, squeeze: f32 },
+    /// The analogue tachometer material (segmented ring, notches, redline arc, radial shade) over a square box.
+    AnalogGauge { x: f32, y: f32, size: f32, redline: f32, dash: f32 },
+    /// The analogue needle material over a square box centred on the dial; `angle` radians clockwise.
+    AnalogNeedle { x: f32, y: f32, size: f32, angle: f32, blur: f32 },
+    /// The digital RPM rail material over a 302x24 box; `current` and `redline` are 0..1 shares.
+    DigitalGauge { x: f32, y: f32, w: f32, h: f32, current: f32, redline: f32 },
+    /// An anti-aliased ring with an optional soft glow over a square box; radii are 0..1 of half the box.
+    Ring { x: f32, y: f32, size: f32, inner: f32, outer: f32, glow: f32, strength: f32, colour: [f32; 4], glow_colour: [f32; 4] },
 }
 
 /// What a client shows: items around an anchor point (shares of the output's width and height), their
@@ -66,18 +79,22 @@ pub struct Layer {
     pub items: Vec<Item>,
 }
 
-/// The places a layer is kept, drawn in this order: a question over the menu.
+/// The places a layer is kept, drawn in this order: the driving HUD under the menu, a question over it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
-    Menu = 0,
-    Prompt = 1,
+    Hud = 0,
+    Menu = 1,
+    Prompt = 2,
 }
 
-static LAYERS: [Mutex<Option<Layer>>; 2] = [const { Mutex::new(None) }; 2];
-static SHOWN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+/// How many [`Slot`]s there are.
+const SLOTS: usize = 3;
+
+static LAYERS: [Mutex<Option<Layer>>; SLOTS] = [const { Mutex::new(None) }; SLOTS];
+static SHOWN: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
 /// What each layer holds, counted up by [`show`]/[`hide`]: the drawn items are laid out again only when
 /// one of these moved (a frame otherwise re-uses the last layout: the menu's own is not small).
-static VERSIONS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static VERSIONS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 
 /// Shows `layer` in `slot` from the next present on.
 pub fn show(slot: Slot, layer: Layer) {
@@ -112,13 +129,13 @@ pub fn measure(face: Face, size: f32, text: &str) -> f32 {
 }
 
 /// The items as the shader takes them, in target pixels.
-fn items(layer: &Layer, size: [u32; 2], out: &mut Vec<[f32; 20]>) {
+fn items(layer: &Layer, size: [u32; 2], out: &mut Vec<[f32; 24]>) {
     let k = size[1] as f32 / 1080.0 * layer.scale;
     let (ax, ay) = (layer.anchor[0] * size[0] as f32, layer.anchor[1] * size[1] as f32);
     for item in &layer.items {
         match item {
             Item::Box { x, y, w, h, slant, top, bottom } => {
-                let mut v = [0f32; 20];
+                let mut v = [0f32; 24];
                 v[..4].copy_from_slice(&[ax + x * k, ay + y * k, w * k, h * k]);
                 v[8..12].copy_from_slice(top);
                 v[12..16].copy_from_slice(bottom);
@@ -139,10 +156,10 @@ fn items(layer: &Layer, size: [u32; 2], out: &mut Vec<[f32; 20]>) {
                     let [gx, gy, gw, gh] = g.cell;
                     let [left, top] = g.offset;
                     if gw > 0 {
-                        let mut v = [0f32; 20];
+                        let mut v = [0f32; 24];
                         v[..4].copy_from_slice(&[
-                            pen + f32::from(left) * scale,
-                            base + f32::from(top) * scale,
+                            pen + left * scale,
+                            base + top * scale,
                             f32::from(gw) * scale,
                             f32::from(gh) * scale,
                         ]);
@@ -153,6 +170,72 @@ fn items(layer: &Layer, size: [u32; 2], out: &mut Vec<[f32; 20]>) {
                     }
                     pen += g.advance * scale;
                 }
+            }
+            Item::TextFit { x, y, size: em, face, align, colour, text, squeeze } => {
+                let scale = em * k / EM[*face as usize];
+                let sx = scale * squeeze.max(0.05);
+                let width = measure(*face, *em, text) * k * squeeze.max(0.05);
+                let mut pen = ax + x * k - match align {
+                    Align::Left => 0.0,
+                    Align::Centre => width / 2.0,
+                    Align::Right => width,
+                };
+                let base = ay + y * k;
+                for c in text.chars() {
+                    let g = glyph(*face, c);
+                    let [gx, gy, gw, gh] = g.cell;
+                    let [left, top] = g.offset;
+                    if gw > 0 {
+                        let mut v = [0f32; 24];
+                        v[..4].copy_from_slice(&[
+                            pen + left * sx,
+                            base + top * scale,
+                            f32::from(gw) * sx,
+                            f32::from(gh) * scale,
+                        ]);
+                        v[4..8].copy_from_slice(&[f32::from(gx), f32::from(gy), f32::from(gw), f32::from(gh)]);
+                        v[8..12].copy_from_slice(colour);
+                        v[12..16].copy_from_slice(colour);
+                        out.push(v);
+                    }
+                    pen += g.advance * sx;
+                }
+            }
+            Item::AnalogGauge { x, y, size: s, redline, dash } => {
+                let mut v = [0f32; 24];
+                v[..4].copy_from_slice(&[ax + x * k, ay + y * k, s * k, s * k]);
+                v[6] = -1.0;
+                v[8..12].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
+                v[12..16].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
+                v[20..24].copy_from_slice(&[*redline, *dash, 0.0, 0.0]);
+                out.push(v);
+            }
+            Item::AnalogNeedle { x, y, size: s, angle, blur } => {
+                let mut v = [0f32; 24];
+                v[..4].copy_from_slice(&[ax + x * k, ay + y * k, s * k, s * k]);
+                v[6] = -2.0;
+                v[8..12].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
+                v[12..16].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
+                v[20..24].copy_from_slice(&[*angle, *blur, 0.0, 0.0]);
+                out.push(v);
+            }
+            Item::DigitalGauge { x, y, w, h, current, redline } => {
+                let mut v = [0f32; 24];
+                v[..4].copy_from_slice(&[ax + x * k, ay + y * k, w * k, h * k]);
+                v[6] = -3.0;
+                v[8..12].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
+                v[12..16].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
+                v[20..24].copy_from_slice(&[*current, *redline, 0.0, 0.0]);
+                out.push(v);
+            }
+            Item::Ring { x, y, size: s, inner, outer, glow, strength, colour, glow_colour } => {
+                let mut v = [0f32; 24];
+                v[..4].copy_from_slice(&[ax + x * k, ay + y * k, s * k, s * k]);
+                v[6] = -4.0;
+                v[8..12].copy_from_slice(colour);
+                v[12..16].copy_from_slice(glow_colour);
+                v[20..24].copy_from_slice(&[*inner, *outer, *glow, *strength]);
+                out.push(v);
             }
         }
     }
@@ -174,6 +257,16 @@ unsafe impl Sync for Pass {}
 /// The pass for `device`, made on first use. It belongs to the device that made it (root signature, pipeline
 /// states and resources are the device's own), so a device the layer makes anew gets a pass of its own
 /// instead of objects of a device that may be gone.
+/// Makes the interface's pass (atlas upload, root signature) and the pipeline for `format` now, so the
+/// first layer shown does not pay for them on a game frame.
+pub(crate) fn warm(device: &ID3D12Device, format: DXGI_FORMAT) {
+    let at = std::time::Instant::now();
+    if let Some(pass) = pass(device) {
+        let _ = pass.pipeline(device, format);
+    }
+    tracing::info!(ms = at.elapsed().as_millis() as u64, "interface: warmed");
+}
+
 fn pass(device: &ID3D12Device) -> Option<Arc<Pass>> {
     static PASS: Mutex<Option<(usize, Option<Arc<Pass>>)>> = Mutex::new(None);
     let at = device.as_raw() as usize;
@@ -197,6 +290,73 @@ fn pass(device: &ID3D12Device) -> Option<Arc<Pass>> {
     };
     *slot = Some((at, made.clone()));
     made
+}
+
+/// The atlas, unpacked from its LZ4 block (see `make_atlas.py`).
+fn unpack_atlas() -> Option<Vec<u8>> {
+    let want = ATLAS_W as usize * ATLAS_H as usize;
+    let src = ATLAS_PACKED;
+    let mut out = Vec::with_capacity(want);
+    let mut i = 0usize;
+    while i < src.len() {
+        let token = src[i];
+        i += 1;
+        let mut lit = (token >> 4) as usize;
+        if lit == 15 {
+            loop {
+                let b = *src.get(i)?;
+                i += 1;
+                lit += b as usize;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        if i + lit > src.len() || out.len() + lit > want {
+            return None;
+        }
+        out.extend_from_slice(&src[i..i + lit]);
+        i += lit;
+        if i >= src.len() {
+            break;
+        }
+        let off = u16::from_le_bytes([*src.get(i)?, *src.get(i + 1)?]) as usize;
+        i += 2;
+        if off == 0 || off > out.len() {
+            return None;
+        }
+        let mut mlen = (token & 0x0f) as usize;
+        if mlen == 15 {
+            loop {
+                let b = *src.get(i)?;
+                i += 1;
+                mlen += b as usize;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        mlen += 4;
+        if out.len() + mlen > want {
+            return None;
+        }
+        let start = out.len() - off;
+        for k in 0..mlen {
+            let b = out[start + k];
+            out.push(b);
+        }
+    }
+    (out.len() == want).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_packed_atlas_unpacks_to_its_size() {
+        let raw = super::unpack_atlas().expect("atlas");
+        assert_eq!(raw.len(), super::ATLAS_W as usize * super::ATLAS_H as usize);
+        assert!(raw.iter().any(|&b| b != 0));
+    }
 }
 
 fn upload(device: &ID3D12Device, size: u64) -> windows::core::Result<ID3D12Resource> {
@@ -256,10 +416,11 @@ impl Pass {
             let blob = blob.ok_or_else(windows::core::Error::empty)?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-            let atlas = upload(device, ATLAS.len().next_multiple_of(4) as u64)?;
+            let raw = unpack_atlas().ok_or_else(windows::core::Error::empty)?;
+            let atlas = upload(device, raw.len().next_multiple_of(4) as u64)?;
             let mut at = std::ptr::null_mut();
             atlas.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut at))?;
-            std::ptr::copy_nonoverlapping(ATLAS.as_ptr(), at.cast::<u8>(), ATLAS.len());
+            std::ptr::copy_nonoverlapping(raw.as_ptr(), at.cast::<u8>(), raw.len());
             atlas.Unmap(0, None);
             let ring = upload(device, TURNS as u64 * MOST * ITEM)?;
             let mut mapped = std::ptr::null_mut();
@@ -344,7 +505,7 @@ pub(crate) fn record(
     turn: usize,
 ) {
     struct Cache {
-        versions: [u64; 2],
+        versions: [u64; SLOTS],
         size: [u32; 2],
         /// The layout the items below are, counted up whenever they are laid out again.
         layout: u64,
@@ -353,10 +514,10 @@ pub(crate) fn record(
         uploaded: [u64; TURNS],
         /// The ring the turns above belong to (a pass of a device made anew starts a new one).
         ring: usize,
-        all: Vec<[f32; 20]>,
+        all: Vec<[f32; 24]>,
     }
     static CACHE: Mutex<Cache> = Mutex::new(Cache {
-        versions: [u64::MAX; 2],
+        versions: [u64::MAX; SLOTS],
         size: [0; 2],
         layout: 0,
         uploaded: [u64::MAX; TURNS],
@@ -365,7 +526,7 @@ pub(crate) fn record(
     });
     let turn = turn % TURNS;
     // The menu does not change between inputs: lay it out again only when it did (or the target did).
-    let versions = [VERSIONS[0].load(Ordering::Acquire), VERSIONS[1].load(Ordering::Acquire)];
+    let versions = [VERSIONS[0].load(Ordering::Acquire), VERSIONS[1].load(Ordering::Acquire), VERSIONS[2].load(Ordering::Acquire)];
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if cache.versions != versions || cache.size != size {
         cache.all.clear();

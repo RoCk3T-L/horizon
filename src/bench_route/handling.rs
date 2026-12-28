@@ -47,6 +47,16 @@ const VT_DAMAGE: usize = 0x655_9640;
 const GEARBOX_UPDATE: usize = 0x519_9c60;
 /// The update's head: `push r15; push r14; push r13`.
 const GEARBOX_HEAD: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
+/// The engine / transmission component accessors (entity id → component), with their first bytes as
+/// Kerosene checks them for this build.
+const ENGINE_COMPONENT: usize = 0x505_72a0;
+const GEARBOX_COMPONENT: usize = 0x505_6860;
+const ACCESSOR_HEAD: [u8; 16] = [
+    0x89, 0xc8, 0x25, 0x00, 0x00, 0x3e, 0x00, 0x3d, 0x00, 0x00, 0x04, 0x00, 0x75, 0x3a, 0x81, 0xe1,
+];
+/// Whether each accessor above is where this build has it (checked once, when the image is mapped).
+static ENGINE_OK: AtomicBool = AtomicBool::new(false);
+static GEARBOX_OK: AtomicBool = AtomicBool::new(false);
 
 /// Our copy of the update's displaced head, then a jump back into it (0: not hooked).
 static GEARBOX_TRAMPOLINE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -100,8 +110,9 @@ pub struct Handling {
     pub final_drive: f32,
     /// Per forward gear (the first gear first): multiplier of that gear's own ratio.
     pub ratios: [f32; 8],
-    /// Per forward gear: the engine speed the gear shifts up at, RPM (0: the car's own).
-    pub shift_rpm: [f32; 8],
+    /// The engine speed the gearbox shifts up at, RPM (None: the car's own). Applied as a share of the
+    /// engine's redline to the handling data's up-shift field (+0x5c, vehiclehandling.zmt 0x138D6563).
+    pub shift_point: Option<f32>,
     /// Share of traction at the front (0 to 1).
     pub traction_bias: Option<f32>,
     /// Low-speed traction loss multiplier (wheels +0x108).
@@ -131,6 +142,23 @@ pub struct Handling {
 /// RPM in a radian a second (the gearbox tables are angular speeds).
 pub const RPM_PER_RAD_S: f32 = 60.0 / std::f32::consts::TAU;
 
+/// The handling data's up-shift point: the share of the engine's redline the gearbox shifts up at
+/// (vehiclehandling.zmt field 0x138D6563, +0x5c; 0.9 on a banshee, above 1 never shifts).
+const UPSHIFT_FIELD: u64 = 0x5c;
+/// A shift point is kept below the redline (at the redline the limiter holds the engine there and the
+/// gearbox would not shift up) and above a share that still lets the engine pull.
+pub const SHIFT_POINT_MIN_FACTOR: f32 = 0.45;
+pub const SHIFT_POINT_MAX_FACTOR: f32 = 0.98;
+
+/// The RPM range a shift point may be set to for a car whose redline is `redline` (RPM), rounded
+/// inward to 100 RPM steps.
+pub fn shift_point_bounds(redline: f32) -> (f32, f32) {
+    let redline = if redline.is_finite() && redline > 1000.0 { redline } else { 7000.0 };
+    let lo = ((redline * SHIFT_POINT_MIN_FACTOR).max(1000.0) / 100.0).ceil() * 100.0;
+    let hi = ((redline * SHIFT_POINT_MAX_FACTOR) / 100.0).floor() * 100.0;
+    (lo, hi.max(lo + 100.0))
+}
+
 pub const STOCK: Handling = Handling {
     grip_front: 1.0,
     grip_rear: 1.0,
@@ -156,7 +184,7 @@ pub const STOCK: Handling = Handling {
     drive_grip_rear: 1.0,
     final_drive: 1.0,
     ratios: [1.0; 8],
-    shift_rpm: [0.0; 8],
+    shift_point: None,
     traction_bias: None,
     low_speed_traction_loss: None,
     abs_bias: None,
@@ -184,10 +212,10 @@ pub struct Stock {
     pub gears: u32,
     /// Per forward gear: the car's own ratio.
     pub ratios: [f32; 8],
-    /// Per forward gear: the car's own up-shift speed, RPM (0 where none).
-    pub shift_rpm: [f32; 8],
-    /// The engine's top speed, RPM (0: not known; the menu then offers its own ceiling).
-    pub shift_top: f32,
+    /// The engine's redline, RPM (0: not known yet).
+    pub redline: f32,
+    /// The car's own up-shift point, RPM (its handling data's up-shift share times the redline; 0: not known).
+    pub shift_point: f32,
     /// The front axle's drive setup (coupling, preload, lock, axle drive), as the car carries it.
     pub front_drive: [f32; 4],
     /// The car's own front / rear drive grip (+0x88, +0x8c).
@@ -265,9 +293,10 @@ struct Own {
     drive_grip: [f32; 2],
     /// Per suspension axle: (comp damp, rebound damp, upper, lower, raise, spring +0xb4, spring +0xb8).
     axles: Vec<[f32; 7]>,
-    /// The engine's top speed, RPM (0 when the transmission said nothing usable): what a shift point can
-    /// be set up to.
-    max_rpm: f32,
+    /// The engine's redline, RPM (0 when the engine was not readable).
+    redline: f32,
+    /// The handling data's own up-shift share (+0x5c).
+    shift_point: f32,
     /// The downforce component's two coefficients, the front axle first, and its last fields (probe only).
     downforce: [f32; 2],
     /// The chassis' air drag coefficient (+0x0c).
@@ -298,7 +327,6 @@ struct Own {
     gearbox: u64,
     gears: u32,
     ratios: Vec<f32>,
-    ups: Vec<f32>,
 }
 
 /// The stock values remembered for a vehicle instance, with the components they were read from (or
@@ -313,45 +341,42 @@ struct StockRecord {
     /// The components carry a tune of ours: re-entering must write the saved tune over the stock
     /// values again, even where the saved tune is stock, or the old values stay on the car.
     tuned: bool,
-    /// The gearbox object's tables may carry our ratios / up-shift speeds from a previous entry.
-    gearbox_tuned: bool,
 }
 
 static STOCK_RECORDS: Mutex<Vec<StockRecord>> = Mutex::new(Vec::new());
 
-fn remembered_stock(ptr: u64, id: u32, comps: &Comps) -> Option<(Own, bool, bool)> {
+fn remembered_stock(ptr: u64, id: u32, comps: &Comps) -> Option<(Own, bool)> {
     let records = STOCK_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
     records
         .iter()
         .find(|r| r.ptr == ptr && r.id == id && r.comps.same(comps))
-        .map(|r| (r.own.clone(), r.tuned, r.gearbox_tuned))
+        .map(|r| (r.own.clone(), r.tuned))
 }
 
 fn remember_stock(ptr: u64, id: u32, comps: &Comps, own: &Own) {
     let mut records = STOCK_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = records.iter_mut().find(|r| r.ptr == ptr && r.id == id) {
-        // Keep the stock gearbox tables already learned if this read has none (a component rebuild
-        // reads the drivetrain's ratios but not the transmission object's up-shift speeds).
-        let (ups, max_rpm) = (r.own.ups.clone(), r.own.max_rpm);
+        // Keep the stock gearbox ratios already learned if this read has none (a component rebuild
+        // reads the drivetrain's ratios but not the transmission object's).
+        let (ratios, gears) = (r.own.ratios.clone(), r.own.gears);
         r.comps = *comps;
         r.own = own.clone();
-        if r.own.ups.is_empty() && !ups.is_empty() {
-            r.own.ups = ups;
-            r.own.max_rpm = max_rpm;
+        if r.own.ratios.is_empty() && !ratios.is_empty() {
+            r.own.ratios = ratios;
+            r.own.gears = gears;
         }
         return;
     }
     if records.len() >= 64 {
         records.remove(0);
     }
-    records.push(StockRecord { ptr, id, comps: *comps, own: own.clone(), tuned: false, gearbox_tuned: false });
+    records.push(StockRecord { ptr, id, comps: *comps, own: own.clone(), tuned: false });
 }
 
-fn remember_flags(ptr: u64, id: u32, tuned: bool, gearbox_tuned: bool) {
+fn remember_flags(ptr: u64, id: u32, tuned: bool) {
     let mut records = STOCK_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = records.iter_mut().find(|r| r.ptr == ptr && r.id == id) {
         r.tuned = tuned;
-        r.gearbox_tuned = gearbox_tuned;
     }
 }
 
@@ -359,9 +384,7 @@ fn remember_gearbox_stock(ptr: u64, id: u32, own: &Own) {
     let mut records = STOCK_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = records.iter_mut().find(|r| r.ptr == ptr && r.id == id) {
         r.own.ratios = own.ratios.clone();
-        r.own.ups = own.ups.clone();
         r.own.gears = own.gears;
-        r.own.max_rpm = own.max_rpm;
     }
 }
 
@@ -403,8 +426,6 @@ struct Car {
     /// The car was entered still carrying a tune of ours: the saved tune has to be written over the
     /// stock values in full, even the parts that are stock in the saved tune.
     carried_tune: bool,
-    /// The transmission object's tables may still carry our ratios / up-shift speeds.
-    gearbox_tuned: bool,
     /// When the wheels were last set up: a rebuild right after it is its own echo, not an edit.
     set_up_at: Option<Instant>,
     /// How far the read of this car has got (a stage a look).
@@ -440,7 +461,6 @@ impl Car {
             resetup_for: None,
             rebind: false,
             carried_tune: false,
-            gearbox_tuned: false,
             set_up_at: None,
             stage: Stage::Object,
             stock_at: None,
@@ -609,6 +629,111 @@ pub(super) fn wheel_comp(id: u32) -> Option<u64> {
 /// The caches above: (entity or entity id, tick, pointer).
 static PTR: Mutex<Option<(Entity, u64, u64)>> = Mutex::new(None);
 static WHEEL: Mutex<Option<(u32, u64, u64)>> = Mutex::new(None);
+
+/// Checks the engine / transmission component accessors against their bytes for this build.
+///
+/// # Safety
+/// The image of `size` bytes at `base` is mapped.
+pub(super) unsafe fn check_live(base: usize, size: usize) {
+    let ok = |rva: usize| -> bool {
+        if rva + ACCESSOR_HEAD.len() > size {
+            return false;
+        }
+        // SAFETY: inside the mapped image (checked above).
+        let head = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, ACCESSOR_HEAD.len()) };
+        head == ACCESSOR_HEAD
+    };
+    ENGINE_OK.store(ok(ENGINE_COMPONENT), Ordering::Relaxed);
+    GEARBOX_OK.store(ok(GEARBOX_COMPONENT), Ordering::Relaxed);
+    tracing::info!(
+        engine = ENGINE_OK.load(Ordering::Relaxed),
+        gearbox = GEARBOX_OK.load(Ordering::Relaxed),
+        "horizon: live telemetry accessors checked"
+    );
+}
+
+/// The player's car's live engine and gearbox readings, for the speedometer.
+pub(super) struct Live {
+    pub rpm: f32,
+    pub redline: f32,
+    /// -1 reverse, 0 unknown/neutral, 1.. forward gear.
+    pub gear: i32,
+}
+
+/// Reads the player's car's live telemetry (the engine's runtime object through its accessor, the
+/// transmission's gear through its own).
+pub(super) fn live(v: Entity) -> Option<Live> {
+    let ptr = vehicle_ptr(v)?;
+    let id: u32 = rd::<u32>(ptr + 0x9c)?;
+    let engine = engine_runtime(id)?;
+    let rpm = rd::<f32>(engine + 0x34)? * RPM_PER_RAD_S;
+    let redline = rd::<f32>(engine + 0x70)? * RPM_PER_RAD_S;
+    if !rpm.is_finite()
+        || !(0.0..=40000.0).contains(&rpm)
+        || !redline.is_finite()
+        || !(1000.0..=25000.0).contains(&redline)
+    {
+        return None;
+    }
+    let gear = match gearbox_object(id, ptr) {
+        Some(t) => {
+            let count: i32 = rd::<i32>(t + 0xd4).unwrap_or(0);
+            let first: i32 = rd::<i32>(t + 0xe8).unwrap_or(0);
+            let reverse: i32 = rd::<i32>(t + 0xe4).unwrap_or(-1);
+            let current: i32 = rd::<i32>(t + 0xc4).unwrap_or(-1);
+            if count < 1
+                || count > 16
+                || first < 0
+                || first >= count
+                || reverse < -1
+                || reverse >= first
+                || current < 0
+                || current >= count
+            {
+                0
+            } else if current == reverse {
+                -1
+            } else {
+                current - first + 1
+            }
+        }
+        None => 0,
+    };
+    Some(Live { rpm, redline, gear })
+}
+
+/// The engine's redline, RPM (0 when the engine was not readable).
+fn redline_of(id: u32) -> f32 {
+    engine_runtime(id)
+        .and_then(|e| rd::<f32>(e + 0x70))
+        .map(|r| r * RPM_PER_RAD_S)
+        .filter(|r| r.is_finite() && (1000.0..=25000.0).contains(r))
+        .unwrap_or(0.0)
+}
+
+fn engine_runtime(id: u32) -> Option<u64> {
+    if !ENGINE_OK.load(Ordering::Relaxed) {
+        return None;
+    }
+    let comp = call1(ENGINE_COMPONENT, u64::from(id)).filter(|&c| c > 0x10000)?;
+    let engine = rd::<u64>(comp + 0xf0)?;
+    (engine > 0x10000).then_some(engine)
+}
+
+/// The player's transmission object: through the gearbox accessor when it is where this build has it,
+/// else the one the gearbox update's hook last saw (when that one is this car's).
+fn gearbox_object(id: u32, veh: u64) -> Option<u64> {
+    if GEARBOX_OK.load(Ordering::Relaxed)
+        && let Some(t) = call1(GEARBOX_COMPONENT, u64::from(id))
+            .map(|c| c + 0x10)
+            .filter(|&t| t > 0x10000)
+        && rd::<u64>(t) == Some(veh)
+    {
+        return Some(t);
+    }
+    let gb = GEARBOX_SEEN.load(Ordering::Relaxed);
+    (gb > 0x10000 && rd::<u64>(gb) == Some(veh)).then_some(gb)
+}
 
 /// The car's component table: (pointer array, group count, groups).
 fn table(veh: u64) -> Option<(u64, u32, u64)> {
@@ -841,9 +966,9 @@ fn probe_gearbox(veh: u64) {
     );
 }
 
-/// Reads the car's gearbox tables once the hook has seen its transmission object: the ratios at `+0x28` and
-/// the per-gear up-shift speeds at `+0x48`, both eight entries (0 the reverse gear, the forward gears after
-/// it, `+0xd4` the count). Kept as they were, so every edit is a multiplier of the car's own.
+/// Reads the car's gearbox tables once the hook has seen its transmission object: the ratios at `+0x28`
+/// (eight entries: 0 the reverse gear, the forward gears after it, `+0xd4` the count). Kept as they were,
+/// so every edit is a multiplier of the car's own.
 fn learn_gearbox(car: &mut Car) -> bool {
     let gb = GEARBOX_SEEN.load(Ordering::Relaxed);
     if gb <= 0x10000 || rd::<u64>(gb).unwrap_or(0) != car.ptr {
@@ -857,64 +982,35 @@ fn learn_gearbox(car: &mut Car) -> bool {
     let gears = rd::<u32>(gb + 0xd4).unwrap_or(0).clamp(1, 8);
     car.own.gears = gears;
     car.own.gearbox = gb;
-    // The engine's top speed sits in the transmission's state block (the sixth float after +0xa0): every
-    // up-shift speed logged stays under it, so it is what a shift point can be raised to.
-    car.own.max_rpm = rd::<f32>(gb + 0xb8).filter(|&r| (1000.0..=15000.0).contains(&r)).unwrap_or(0.0);
-    // A car entered carrying our tune may still have its tuned ratios and up-shift speeds in the
-    // transmission object: keep the stock ones remembered for the car instead of reading them as stock.
-    if !(car.gearbox_tuned && car.own.ratios.len() == gears as usize && !car.own.ups.is_empty()) {
-        let Some(ratios) = rd::<u64>(gb + 0x28).filter(|&p| p > 0x10000) else { return false };
-        let Some(ups) = rd::<u64>(gb + 0x48).filter(|&p| p > 0x10000) else { return false };
-        car.own.ratios = (0..u64::from(gears)).map(|i| rd::<f32>(ratios + i * 4).unwrap_or(0.0)).collect();
-        car.own.ups = (0..u64::from(gears)).map(|i| rd::<f32>(ups + i * 4).unwrap_or(0.0)).collect();
-        remember_gearbox_stock(car.ptr, car.id, &car.own);
-    }
-    let (count, stock_ratios, stock_rpm) = gear_stock(&car.own);
-    let top = car.own.max_rpm;
+    let Some(ratios) = rd::<u64>(gb + 0x28).filter(|&p| p > 0x10000) else { return false };
+    car.own.ratios = (0..u64::from(gears)).map(|i| rd::<f32>(ratios + i * 4).unwrap_or(0.0)).collect();
+    remember_gearbox_stock(car.ptr, car.id, &car.own);
+    let (count, stock_ratios) = gear_stock(&car.own);
     if let Some(st) = STOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         st.gears = count;
         st.ratios = stock_ratios;
-        st.shift_rpm = stock_rpm;
-        st.shift_top = top;
     }
-    tracing::info!(gearbox = format!("{gb:#x}"), gears, top, "horizon handling: the car's gearbox tables read");
+    tracing::info!(gearbox = format!("{gb:#x}"), gears, "horizon handling: the car's gearbox tables read");
     true
 }
 
-/// Whether the gearbox tune asks for the car's own ratios and up-shift speeds.
-fn gearbox_stock(h: &Handling) -> bool {
-    h.final_drive == 1.0 && h.ratios == [1.0; 8] && h.shift_rpm == [0.0; 8]
-}
-
-/// The forward gears' stock values: their count, their ratios and their up-shift speeds in RPM (0 where the
-/// game's table holds nothing).
-fn gear_stock(own: &Own) -> (u32, [f32; 8], [f32; 8]) {
+/// The forward gears' stock values: their count and their ratios.
+fn gear_stock(own: &Own) -> (u32, [f32; 8]) {
     let mut ratios = [0.0f32; 8];
-    let mut rpm = [0.0f32; 8];
     // The tables' entry 0 is the reverse gear, the forward gears after it.
     let forward = own.ratios.len().saturating_sub(1).min(8);
     for i in 0..forward {
-        let table = i + 1;
-        ratios[i] = own.ratios[table];
-        // The last forward gear has no gear above it: the game puts a "never" value in its entry, left alone.
-        if i + 1 < forward
-            && let Some(&u) = own.ups.get(table)
-            && u > 0.0
-        {
-            rpm[i] = u * RPM_PER_RAD_S;
-        }
+        ratios[i] = own.ratios[i + 1];
     }
-    (forward as u32, ratios, rpm)
+    (forward as u32, ratios)
 }
 
-/// Writes the asked gear ratios and shift points over the car's own (the forward gears only: the reverse
-/// gear, index 0, is left as it is, and so is the top gear's up-shift entry, the game's "never" mark).
+/// Writes the asked gear ratios over the car's own (the forward gears only: the reverse gear, index 0, is
+/// left as it is). The final drive is the multiplier over every forward gear.
 fn write_gearbox(veh: u64, own: &Own, h: &Handling, was: Option<Handling>, force: bool) {
     let was = was.unwrap_or(STOCK);
     // Nothing asked for here that was not already in: a slider of another block writes nothing at all.
-    if own.gearbox == 0
-        || (!force && h.ratios == was.ratios && h.shift_rpm == was.shift_rpm && h.final_drive == was.final_drive)
-    {
+    if own.gearbox == 0 || (!force && h.ratios == was.ratios && h.final_drive == was.final_drive) {
         return;
     }
     // The transmission object must still be this car's: the tables it points at could be freed ones.
@@ -922,18 +1018,10 @@ fn write_gearbox(veh: u64, own: &Own, h: &Handling, was: Option<Handling>, force
         return;
     }
     let Some(ratios) = rd::<u64>(own.gearbox + 0x28).filter(|&p| p > 0x10000) else { return };
-    let Some(ups) = rd::<u64>(own.gearbox + 0x48).filter(|&p| p > 0x10000) else { return };
     let forward = own.ratios.len().saturating_sub(1).min(8);
     for i in 0..forward {
         let table = i + 1;
         wr(ratios + table as u64 * 4, own.ratios[table] * h.final_drive * h.ratios[i]);
-        let Some(&u) = own.ups.get(table) else { continue };
-        if i + 1 < forward {
-            // Nothing shifts up past the engine's own top speed, whatever an older save asked.
-            let rpm = h.shift_rpm[i];
-            let rpm = if rpm > 0.0 && own.max_rpm > 1000.0 { rpm.min(own.max_rpm) } else { rpm };
-            wr(ups + table as u64 * 4, if rpm > 0.0 { rpm / RPM_PER_RAD_S } else { u });
-        }
     }
 }
 
@@ -1071,6 +1159,12 @@ fn read_own(c: &Comps, id: u32) -> Option<Own> {
         .drivetrain
         .map(|d| (pg.rd::<f32>(d + 0x84).unwrap_or(0.0), pg.rd::<f32>(d + 0x88).unwrap_or(0.0)))
         .unwrap_or((0.0, 0.0));
+    let shift_point = c
+        .drivetrain
+        .and_then(|d| pg.rd::<f32>(d + UPSHIFT_FIELD))
+        .filter(|v| v.is_finite() && *v > 0.05 && *v < 3.0)
+        .unwrap_or(0.0);
+    let redline = redline_of(id);
     let damage = c
         .damage
         .map(|d| {
@@ -1113,6 +1207,8 @@ fn read_own(c: &Comps, id: u32) -> Option<Own> {
         inertia,
         shift_up_delay,
         shift_down_delay,
+        redline,
+        shift_point,
         damage,
         ..Own::default()
     };
@@ -1185,7 +1281,8 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>, force: bool)
     let downforce = force || h.downforce_front != was.downforce_front || h.downforce_rear != was.downforce_rear;
     let drivetrain = force
         || h.shift_up_delay != was.shift_up_delay
-        || h.shift_down_delay != was.shift_down_delay;
+        || h.shift_down_delay != was.shift_down_delay
+        || h.shift_point != was.shift_point;
     let damage = force || h.damage != was.damage;
     if let Some(ch) = c.chassis
         && chassis
@@ -1309,6 +1406,18 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>, force: bool)
         if force || own.shift_down_delay > 0.0 || h.shift_down_delay.is_some() {
             wr(dt + 0x88, h.shift_down_delay.map_or(own.shift_down_delay, |v| v / 1000.0));
         }
+        // Up-shift point (+0x5c): the share of the redline the gearbox shifts up at. The car's own
+        // share is kept and put back at stock; an asked RPM is turned into a share with the redline.
+        if h.shift_point.is_some() || (own.shift_point > 0.0 && (force || h.shift_point != was.shift_point)) {
+            let share = match h.shift_point {
+                Some(rpm) => {
+                    let redline = if own.redline > 1000.0 { own.redline } else { 7000.0 };
+                    (rpm / redline).clamp(SHIFT_POINT_MIN_FACTOR, SHIFT_POINT_MAX_FACTOR)
+                }
+                None => own.shift_point,
+            };
+            wr(dt + UPSHIFT_FIELD, share);
+        }
     }
     if let Some(d) = c.damage
         && damage
@@ -1376,15 +1485,23 @@ mod tests {
         own.shift_up_delay = 0.1;
         own.shift_down_delay = 0.035;
         remember_stock(0xdead_0001, 7, &comps, &own);
-        remember_flags(0xdead_0001, 7, true, false);
-        let (got, tuned, gearbox_tuned) = remembered_stock(0xdead_0001, 7, &comps).expect("remembered");
+        remember_flags(0xdead_0001, 7, true);
+        let (got, tuned) = remembered_stock(0xdead_0001, 7, &comps).expect("remembered");
         assert_eq!(got.shift_up_delay, 0.1);
         assert_eq!(got.shift_down_delay, 0.035);
         assert!(tuned);
-        assert!(!gearbox_tuned);
         // A car with different components is not this record.
         let other = Comps { chassis: Some(0x9999), ..comps };
         assert!(remembered_stock(0xdead_0001, 7, &other).is_none());
+    }
+
+    #[test]
+    fn a_shift_point_stays_below_the_redline_and_above_its_floor() {
+        let (lo, hi) = shift_point_bounds(7000.0);
+        assert_eq!((lo, hi), (3200.0, 6800.0));
+        assert!(hi < 7000.0);
+        let (lo, hi) = shift_point_bounds(0.0);
+        assert_eq!((lo, hi), (3200.0, 6800.0));
     }
 }
 
@@ -1429,26 +1546,29 @@ fn read_stage(v: Entity) -> bool {
         Stage::Own => {
             let ptr = car.ptr;
             let id = car.id;
-            let (own, carried_tune, gearbox_tuned) = match remembered_stock(ptr, id, &car.comps) {
-                Some((own, tuned, gb_tuned)) => (Some(own), tuned, gb_tuned),
+            let (own, carried_tune) = match remembered_stock(ptr, id, &car.comps) {
+                Some((own, tuned)) => (Some(own), tuned),
                 None => (
                     read_own(&car.comps, car.id).map(|own| {
                         remember_stock(ptr, id, &car.comps, &own);
-                        remember_flags(ptr, id, false, false);
+                        remember_flags(ptr, id, false);
                         own
                     }),
-                    false,
                     false,
                 ),
             };
             car.carried_tune = carried_tune;
-            car.gearbox_tuned = gearbox_tuned;
             match own {
                 Some(own) => {
                     let up = |i: usize| own.axles.get(i).map_or(0.0, |a| a[2] * 100.0);
                     let down = |i: usize| own.axles.get(i).map_or(0.0, |a| a[3] * 100.0);
-                    let (gears, ratios, shift_rpm) = gear_stock(&own);
-                    tracing::info!(vehicle = format!("{ptr:#x}"), mass = own.mass, steer = own.steer, drive_bias = own.drive_bias, awd = ?own.awd, drive_grip = ?own.drive_grip, brake = own.brake, brake_bias = own.brake_bias, final_drive = own.final_drive, tyre_radius = own.tyre_radius, rim_radius = own.rim_radius, tyre_width = ?[own.tyre_width_front, own.tyre_width_rear], traction_bias = own.traction_bias, abs_bias = own.abs_bias, wheel_mass = own.wheel_mass, com = ?own.com, inertia = ?own.inertia, shift = ?[own.shift_up_delay, own.shift_down_delay], gears = own.gears, forward = gears, ratios = ?own.ratios, damage = ?own.damage, tyres = own.tyres.len(), axles = own.axles.len(), "horizon handling: the car's own values");
+                    let (gears, ratios) = gear_stock(&own);
+                    let stock_shift_point = if own.shift_point > 0.0 && own.redline > 1000.0 {
+                        own.shift_point * own.redline
+                    } else {
+                        0.0
+                    };
+                    tracing::info!(vehicle = format!("{ptr:#x}"), mass = own.mass, steer = own.steer, drive_bias = own.drive_bias, awd = ?own.awd, drive_grip = ?own.drive_grip, brake = own.brake, brake_bias = own.brake_bias, final_drive = own.final_drive, tyre_radius = own.tyre_radius, rim_radius = own.rim_radius, tyre_width = ?[own.tyre_width_front, own.tyre_width_rear], traction_bias = own.traction_bias, abs_bias = own.abs_bias, wheel_mass = own.wheel_mass, com = ?own.com, inertia = ?own.inertia, shift = ?[own.shift_up_delay, own.shift_down_delay], redline = own.redline, shift_point = own.shift_point, gears = own.gears, forward = gears, ratios = ?own.ratios, damage = ?own.damage, tyres = own.tyres.len(), axles = own.axles.len(), "horizon handling: the car's own values");
                     *STOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Stock {
                         steer_deg: own.steer.to_degrees(),
                         brake_bias: own.brake_bias,
@@ -1456,8 +1576,8 @@ fn read_stage(v: Entity) -> bool {
                         mass_kg: own.mass,
                         gears,
                         ratios,
-                        shift_rpm,
-                        shift_top: own.max_rpm,
+                        redline: own.redline,
+                        shift_point: stock_shift_point,
                         front_drive: [own.awd[2], own.awd[3], own.awd[4], own.awd[5]],
                         drive_grip: own.drive_grip,
                         final_drive: own.final_drive,
@@ -1584,24 +1704,18 @@ pub(super) fn tick(v: Entity) {
                 if let Some(mut fresh) = read_own(&c.comps, c.id) {
                     // The fresh components are the car's own again (plus the game's own changes): remember
                     // them as the stock, so a later entry does not take this read for a tuned one.
-                    let mut stock = fresh.clone();
-                    if stock.ups.is_empty() && !c.own.ups.is_empty() {
-                        stock.ups = c.own.ups.clone();
-                        stock.max_rpm = c.own.max_rpm;
-                    }
+                    let stock = fresh.clone();
                     // Keep what the transmission object gave once it was seen; before that the drivetrain
                     // component's ratios read with the fresh components are the better ones.
                     if c.own.gearbox != 0 {
                         fresh.gearbox = c.own.gearbox;
                         fresh.gears = c.own.gears;
                         fresh.ratios = c.own.ratios.clone();
-                        fresh.ups = c.own.ups.clone();
-                        fresh.max_rpm = c.own.max_rpm;
                     }
                     c.own = fresh;
                     c.carried_tune = false;
                     remember_stock(c.ptr, c.id, &c.comps, &stock);
-                    remember_flags(c.ptr, c.id, false, c.gearbox_tuned);
+                    remember_flags(c.ptr, c.id, false);
                 }
                 // A rebuild right after the wheels were set up is the set-up's own echo (the game re-copies
                 // the model's values when it rebuilds): the tune goes back in, and no second set-up is asked
@@ -1618,6 +1732,9 @@ pub(super) fn tick(v: Entity) {
         return;
     }
     let Some(car) = car.as_mut().filter(|c| c.ptr != 0) else { return };
+    if car.own.redline <= 0.0 {
+        car.own.redline = redline_of(car.id);
+    }
     publish_tyre_radius(car.id);
     probe_gearbox(car.ptr);
     let relearned = learn_gearbox(car);
@@ -1644,11 +1761,8 @@ pub(super) fn tick(v: Entity) {
     if car.applied == Some(want) {
         // The transmission object was rebuilt: put the gearbox tune on the new tables.
         if relearned {
-            write_gearbox(car.ptr, &car.own, &want, None, car.gearbox_tuned);
-            if car.own.gearbox > 0x10000 {
-                car.gearbox_tuned = !gearbox_stock(&want);
-            }
-            remember_flags(car.ptr, car.id, want != STOCK, car.gearbox_tuned);
+            write_gearbox(car.ptr, &car.own, &want, None, false);
+            remember_flags(car.ptr, car.id, want != STOCK);
         }
         if car.rebind {
             car.resetup_at = Some(Instant::now() + RESETUP_AFTER);
@@ -1662,15 +1776,12 @@ pub(super) fn tick(v: Entity) {
     if car.applied.is_none() && want == STOCK {
         if car.carried_tune {
             write(&car.comps, &car.own, &want, None, true);
+            write_gearbox(car.ptr, &car.own, &want, None, true);
             car.carried_tune = false;
             car.resetup_at = Some(Instant::now() + RESETUP_AFTER);
             car.resetup_for = Some(want);
         }
-        if car.gearbox_tuned && car.own.gearbox > 0x10000 {
-            write_gearbox(car.ptr, &car.own, &want, None, true);
-            car.gearbox_tuned = false;
-        }
-        remember_flags(car.ptr, car.id, false, car.gearbox_tuned);
+        remember_flags(car.ptr, car.id, false);
         car.applied = Some(want);
         if car.rebind {
             car.resetup_at = Some(Instant::now() + RESETUP_AFTER);
@@ -1728,12 +1839,9 @@ pub(super) fn tick(v: Entity) {
     }
     let force = car.carried_tune;
     write(&car.comps, &car.own, &want, car.applied, force);
-    write_gearbox(car.ptr, &car.own, &want, car.applied, force || car.gearbox_tuned);
+    write_gearbox(car.ptr, &car.own, &want, car.applied, force);
     car.carried_tune = false;
-    if car.own.gearbox > 0x10000 {
-        car.gearbox_tuned = !gearbox_stock(&want);
-    }
-    remember_flags(car.ptr, car.id, want != STOCK, car.gearbox_tuned);
+    remember_flags(car.ptr, car.id, want != STOCK);
     // The wheels are set up again only for what they cache (the tyres, the suspension, the drive shares):
     // a change to anything else — the chassis, the steer lock, the brakes, the downforce, the gearbox — is
     // read live and costs no frame at all. And only once for a given tune: putting the same values back
@@ -1775,7 +1883,7 @@ fn needs_resetup(a: Handling, b: Handling) -> bool {
         h.downforce_front = 1.0;
         h.downforce_rear = 1.0;
         h.ratios = [1.0; 8];
-        h.shift_rpm = [0.0; 8];
+        h.shift_point = None;
         h.final_drive = 1.0;
         h.com_long = None;
         h.com_height = None;

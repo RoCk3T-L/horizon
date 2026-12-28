@@ -230,7 +230,7 @@ fn complain(why: String) {
 
 /// Draws the interface over the frame `swap` is about to present.
 fn draw(swap: *mut c_void) {
-    if drawing_off() || !crate::fui::shown() {
+    if drawing_off() {
         return;
     }
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -244,6 +244,12 @@ fn draw(swap: *mut c_void) {
         }
     }
     let Some(overlay) = state.as_mut() else { return };
+    if !crate::fui::shown() {
+        // Nothing to draw yet: make the pass and its atlas/pipeline now, on the loading screen rather
+        // than on the first frame that shows a layer (entering a car would hitch there).
+        overlay.warm();
+        return;
+    }
     if let Err(why) = overlay.frame() {
         complain(why);
     }
@@ -315,6 +321,7 @@ struct Overlay {
     views: [usize; BUFFERS],
     fence: ID3D12Fence,
     value: u64,
+    warmed: bool,
 }
 
 /// A swap chain that was presented through and is now gone (or replaced) may still have our lists in
@@ -377,7 +384,29 @@ impl Overlay {
                 views: [0; BUFFERS],
                 fence,
                 value: 0,
+                warmed: false,
             })
+        }
+    }
+
+    fn warm(&mut self) {
+        if self.warmed {
+            return;
+        }
+        self.warmed = true;
+        // SAFETY: a live swap chain; `ManuallyDrop` leaves its count alone.
+        let swap = ManuallyDrop::new(unsafe { std::mem::transmute::<*mut c_void, IDXGISwapChain3>(self.swap as *mut c_void) });
+        let Ok(desc) = (unsafe { swap.GetDesc1() }) else { return };
+        let device = self.device.clone();
+        let format = desc.Format;
+        // The atlas upload and the first pipeline compile take a couple of seconds; compiling on this
+        // thread would freeze the frame it is first presented on, so it runs on its own thread. A frame
+        // that needs the pass before it finishes waits for it there (never during a loading screen).
+        let spawned = std::thread::Builder::new()
+            .name("horizon-fui-warm".to_owned())
+            .spawn(move || crate::fui::warm(&device, format));
+        if spawned.is_err() {
+            crate::fui::warm(&self.device, format);
         }
     }
 

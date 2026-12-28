@@ -4,6 +4,8 @@
 
 Vehicle tuning menu for GTA VI, shipped as a standalone ASI plugin.
 
+> **Unofficial mod**: Horizon is a free, unofficial, offline single-player mod. It is not affiliated with, endorsed by, or sponsored by Rockstar Games or Take-Two Interactive, or by Microsoft Corporation. Grand Theft Auto, GTA and GTA VI are trademarks of Take-Two Interactive; Forza Horizon is a trademark of Microsoft Corporation. No game files or game assets are included.
+
 Press **F4** in game to open the tuning screen and adjust the car you are driving — power, top speed, handling, stance and engine sound — live, with tunes saved per car model. The key is configurable: set `HORIZON_MENU_KEY` to use another one.
 
 The last section, **Settings**, switches the interface language while the game runs (English, Simplified Chinese, Russian, German, French, Spanish, Brazilian Portuguese); the pick is kept in the tunes file for the next start.
@@ -99,8 +101,25 @@ Written for this plugin:
 - `title` — finds the game image in-process instead of being handed it by the loader
 - `input` — a low-level keyboard hook in place of the layer's gameinput hook
 - `overlay` — draws over the layer's swap chain
+- `speedo` — the speedometer HUD (Analogue and Digital layouts, style inspired by the Forza Horizon games)
 
-The approach to locating native handlers in the game follows **ViceHook** (MIT).
+REDLINE in turn builds on earlier community work; our thanks to its authors as well:
+
+- **larp** and **VIctory** by Marvisak and contributors (GPL-3.0-or-later) — the base REDLINE is built on
+- **Menyoo DX12** (Menyoo for GTA VI, [joeplenty/menyoo-dx12](https://github.com/joeplenty/menyoo-dx12), MIT) — reference for some vehicle functions and offsets of this build
+- **OpenVI**, **SixNG** and **SparkIV** — game data research
+- **Fira Sans Condensed**, **Archivo**, **Noto Sans** and **Noto Sans SC** (SIL Open Font License 1.1) — the interface's fonts, rendered into its glyph atlas
+
+Other open-source projects that helped along the way:
+
+- **ViceHook** ([0x000NULL/vicehook](https://github.com/0x000NULL/vicehook), MIT) — the approach to locating native handlers in the game
+- **Kerosene** ([ACDevkit/Kerosene](https://github.com/ACDevkit/Kerosene), MIT) — references for the game's vehicle components and tuning fields
+- **VISE** ([letilav0/VISE](https://github.com/letilav0/VISE), MIT) — the speedometer's visibility natives and game state checks
+- **Manual 6** ([jackonick/Manual-6](https://github.com/jackonick/Manual-6), GPL-3.0-or-later) — the horsepower reading is taken from its gearbox hook only when the host layer provides it; this standalone plugin does not include it, so the power row falls back to a multiplier
+
+Horizon is not affiliated with or endorsed by Microsoft Corporation. Forza Horizon is a trademark of Microsoft Corporation; the speedometer's layout is inspired by the Forza Horizon HUD and is drawn with our own materials and the fonts listed above.
+
+Third-party license texts are in [THIRD-PARTY.md](THIRD-PARTY.md).
 
 ## License
 

@@ -65,6 +65,7 @@ enum Row {
     PresetsOpen,
     PresetSave,
     Language,
+    Speedometer,
 }
 
 /// The forward gears the car has, or 8 while its gearbox has not been read yet.
@@ -109,9 +110,7 @@ fn rows() -> Vec<(Row, Option<&'static str>)> {
         r.push((Row::Handling(H::Gear(i)), None));
     }
     r.push((Row::Group(Group::ShiftPoints), None));
-    for i in 0..gears {
-        r.push((Row::Handling(H::ShiftRpm(i)), None));
-    }
+    r.push((Row::Handling(H::ShiftPoint), None));
     r.extend([
         (Row::Group(Group::General), Some("TIRES")),
         (Row::Handling(H::TractionBias), None),
@@ -173,6 +172,7 @@ fn rows() -> Vec<(Row, Option<&'static str>)> {
         (Row::PresetSave, None),
         (Row::Group(Group::General), Some("SETTINGS")),
         (Row::Language, None),
+        (Row::Speedometer, None),
     ]);
     r
 }
@@ -691,6 +691,10 @@ fn act_on(m: &mut Menu, act: u32) {
         crate::horizon_tune::set_language(lang::cycle(act & RIGHT != 0));
         return;
     }
+    if row == Some(Row::Speedometer) && act & (LEFT | RIGHT) != 0 {
+        crate::horizon_tune::step_speedometer(act & RIGHT != 0);
+        return;
+    }
     // Left / Right on a tune row change it.
     if let Some(Row::Handling(h)) = row
         && act & (LEFT | RIGHT) != 0
@@ -870,12 +874,20 @@ fn row_of(i: usize, setup: &crate::horizon_tune::Setup) -> (String, Right) {
             let (text, changed, share) = tune::handling_text(h, setup);
             (h.label(), Right::Tune(text, changed, share))
         }
-        Row::PresetsOpen => {
-            let text = tune::matched_preset().unwrap_or_else(|| tune::preset_count().to_string());
-            (t.p.row_open.to_owned(), Right::Value(text))
-        }
+        Row::PresetsOpen => (t.p.row_open.to_owned(), Right::Value(tune::preset_row_text())),
         Row::PresetSave => (t.p.row_save.to_owned(), Right::None),
         Row::Language => (t.row_language.to_owned(), Right::Choice(lang::native_name(lang::lang()).to_owned())),
+        Row::Speedometer => (
+            t.row_speedometer.to_owned(),
+            Right::Choice(
+                match crate::speedo::style() {
+                    crate::speedo::Style::Analogue => t.speedo_analogue,
+                    crate::speedo::Style::Digital => t.speedo_digital,
+                    crate::speedo::Style::Off => t.speedo_off,
+                }
+                .to_owned(),
+            ),
+        ),
     }
 }
 
@@ -1097,7 +1109,6 @@ fn look(m: &Menu) {
     if !list_screen && sec_name == "TRANSMISSION" {
         let highlight = match row {
             Some(Row::Handling(crate::horizon_tune::HRow::Gear(i))) => Some(i),
-            Some(Row::Handling(crate::horizon_tune::HRow::ShiftRpm(i))) => Some(i),
             _ => None,
         };
         let top_mph = crate::bench_route::vehicle_top_speed()
@@ -1204,7 +1215,7 @@ fn look(m: &Menu) {
     let on_tune = !list_screen
         && matches!(
             row,
-            Some(Row::Power | Row::Top | Row::Handling(_) | Row::Wheels(_) | Row::Volume | Row::Cam | Row::Language)
+            Some(Row::Power | Row::Top | Row::Handling(_) | Row::Wheels(_) | Row::Volume | Row::Cam | Row::Language | Row::Speedometer)
         );
     let enter = if m.sounds {
         t.act_pick
@@ -1213,7 +1224,7 @@ fn look(m: &Menu) {
     } else {
         match row {
             Some(Row::EngineSound | Row::PresetsOpen | Row::PresetSave) => t.act_open,
-            Some(Row::Power | Row::Top | Row::Handling(_) | Row::Wheels(_) | Row::Volume | Row::Cam | Row::Language) => "",
+            Some(Row::Power | Row::Top | Row::Handling(_) | Row::Wheels(_) | Row::Volume | Row::Cam | Row::Language | Row::Speedometer) => "",
             _ => t.act_select,
         }
     };

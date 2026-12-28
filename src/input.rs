@@ -36,6 +36,11 @@ pub fn toggle_key() -> usize {
     *KEY.get_or_init(|| std::env::var("HORIZON_MENU_KEY").ok().and_then(|v| parse_key(v.trim())).unwrap_or(TOGGLE_DEFAULT))
 }
 
+/// Whether a virtual key is held now (the hook's last state).
+pub fn key_down(vk: usize) -> bool {
+    KEYS.get(vk).is_some_and(|k| k.load(Ordering::Relaxed))
+}
+
 /// The toggle key's name, for the interface and the log (`F4`, `INS`, `0x73`).
 pub fn toggle_name() -> &'static str {
     static NAME: OnceLock<String> = OnceLock::new();
@@ -304,6 +309,8 @@ pub fn pump() {
             let anything = KEYS.iter().any(|k| k.load(Ordering::Relaxed));
             crate::vehmenu::input(held, toggle, anything);
         }
+        // The speedometer HUD follows the game's picture and telemetry every frame.
+        crate::speedo::frame();
         static OPEN: AtomicBool = AtomicBool::new(false);
         let open = crate::vehmenu::is_open();
         if OPEN.swap(open, Ordering::Relaxed) != open {

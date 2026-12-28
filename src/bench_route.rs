@@ -17,7 +17,7 @@
 //! the game's code stops the menu's work with a log line.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -84,6 +84,62 @@ natives! {
     // Puts the car back on its wheels after a part that changes its height (a suspension item).
     SET_VEHICLE_ON_GROUND_PROPERLY = "SET_VEHICLE_ON_GROUND_PROPERLY", 0xFE1F_80AD_8D9C_CCDA, 0x4A9_4020;
 }
+
+// The speedometer's visibility natives (VISE, build 1.0.2.1). They are checked on their own, so a
+// different handler shape only leaves that check off instead of the whole menu.
+const IS_GAMEPLAY_CAM_RENDERING: Native = Native {
+    name: "IS_GAMEPLAY_CAM_RENDERING",
+    id: 0xB7CB_1BED_799F_158E,
+    rva: 0x03CD_4260,
+};
+const IS_SCREEN_FADED_OUT: Native = Native {
+    name: "IS_SCREEN_FADED_OUT",
+    id: 0x20D0_07B8_0AB8_D37F,
+    rva: 0x03CD_4910,
+};
+const IS_SCREEN_FADED_IN: Native = Native {
+    name: "IS_SCREEN_FADED_IN",
+    id: 0x0430_B50D_C806_5BD9,
+    rva: 0x03CD_48C0,
+};
+const IS_CUTSCENE_PLAYING: Native = Native {
+    name: "_IS_CUTSCENE_PLAYING",
+    id: 0x5729_0336_25ED_A6F2,
+    rva: 0x04BF_56C0,
+};
+const BUSYSPINNER_IS_ON: Native = Native {
+    name: "BUSYSPINNER_IS_ON",
+    id: 0x209E_C5DE_7DC4_084E,
+    rva: 0x044C_0070,
+};
+const VISIBILITY_NATIVES: [Native; 5] = [
+    IS_GAMEPLAY_CAM_RENDERING,
+    IS_SCREEN_FADED_OUT,
+    IS_SCREEN_FADED_IN,
+    IS_CUTSCENE_PLAYING,
+    BUSYSPINNER_IS_ON,
+];
+/// Which of [`VISIBILITY_NATIVES`] had their id in the handler's code (a bit each).
+static VIS_OK: AtomicU32 = AtomicU32::new(0);
+/// `bool Hud_PauseOrShopMenuShown()` (DriveHUD's site for build 1.0.2.1) and its first bytes.
+const HUD_PAUSE_OR_SHOP_MENU: usize = 0x0278_99B0;
+const HUD_PAUSE_HEAD: [u8; 32] = [
+    0x56, 0x48, 0x83, 0xec, 0x20, 0xe8, 0x86, 0xf1, 0x73, 0x02, 0xe8, 0x91, 0xf1, 0x73, 0x02, 0x0f,
+    0xb7, 0x50, 0x28, 0x48, 0x8b, 0x48, 0x20, 0x41, 0xb8, 0xd2, 0x6a, 0xc4, 0x01, 0x48, 0x89, 0xc6,
+];
+static PAUSE_MENU_OK: AtomicBool = AtomicBool::new(false);
+/// The game's pause / full-map bytes and timer (DriveHUD's offsets for build 1.0.2.1).
+const PAUSED_BY_PLAYER: usize = 0x0ABB_E2E0;
+const PAUSED_BY_MENU: usize = 0x0ABB_E2E1;
+/// `g_bPlayerSwitchInProgress`: not 0 while a protagonist swap runs (VISE, build 1.0.2.1).
+const PLAYER_SWITCH_IN_PROGRESS: usize = 0x0A95_15A0;
+const GAME_TIMER: usize = 0x0ABB_EF40;
+const DRAW_LIST_LOCK: usize = 0x074F_7688;
+const DRAW_LIST: usize = 0x074F_76A8;
+const MOVIE_COMPONENT_VTABLE: usize = 0x061B_4FA0;
+const MOVIE_NAME: usize = 184;
+const LOCK_ENTER: usize = 0x0000_4B40;
+const LOCK_LEAVE: usize = 0x04D9_DAB0;
 
 /// PLAYER_PED_ID's handler's first 14 bytes (`push rsi; push rdi; push rbx;
 /// sub rsp, 30h; cmp dword [rcx+10h], 0; mov rsi, rcx`), position
@@ -276,6 +332,21 @@ unsafe fn handler_id(base: usize, size: usize, at: usize) -> Option<u64> {
             id.copy_from_slice(&block[k + 2..k + 10]);
             u64::from_le_bytes(id)
         })
+}
+
+/// Whether the handler at `rva` carries `id` in its code (a looser check than [`handler_id`], for the
+/// optional visibility natives: a different shape only turns that check off).
+///
+/// # Safety
+/// The image of `size` bytes at `base` is mapped.
+unsafe fn native_has_hash(base: usize, size: usize, rva: usize, id: u64) -> bool {
+    if rva.checked_add(0x100).is_none_or(|end| end > size) {
+        return false;
+    }
+    // SAFETY: inside the mapped image (checked above).
+    let code = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, 0x100) };
+    let needle = id.to_le_bytes();
+    code.windows(8).any(|w| w == needle)
 }
 
 /// Calls a native: `args` its cells; the first result cells back.
@@ -568,6 +639,28 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     );
     // SAFETY: the image checked above (build 1.0.2.1, natives where it has them).
     unsafe { handling::install_gearbox_hook(base, size) };
+    // SAFETY: as above.
+    unsafe { handling::check_live(base, size) };
+    let mut vis = 0u32;
+    for (i, n) in VISIBILITY_NATIVES.iter().enumerate() {
+        // SAFETY: inside the mapped image (checked above).
+        if unsafe { native_has_hash(base, size, n.rva, n.id) } {
+            vis |= 1 << i;
+        }
+    }
+    VIS_OK.store(vis, Ordering::Relaxed);
+    let pause_ok = base
+        .checked_add(HUD_PAUSE_OR_SHOP_MENU)
+        .and_then(|at| at.checked_add(HUD_PAUSE_HEAD.len()).map(|end| (at, end)))
+        .is_some_and(|(at, end)| {
+            end <= base + size && {
+                // SAFETY: inside the mapped image (checked above).
+                let head = unsafe { std::slice::from_raw_parts(at as *const u8, HUD_PAUSE_HEAD.len()) };
+                head == HUD_PAUSE_HEAD
+            }
+        });
+    PAUSE_MENU_OK.store(pause_ok, Ordering::Relaxed);
+    tracing::info!(mask = format!("{vis:#x}"), pause_menu = pause_ok, "vehicle menu: visibility natives checked");
 }
 
 // ---------------------------------------------------------------------------
@@ -732,6 +825,270 @@ pub fn vehicle_speed() -> Option<f32> {
         .then(|| f32::from_bits(SPEED.load(Ordering::Relaxed) as u32))
 }
 
+/// The speedometer's telemetry snapshot: published from the script tick, read by the present thread.
+#[derive(Clone, Copy, Debug)]
+pub struct HudTelemetry {
+    pub speed_mps: f32,
+    pub rpm: f32,
+    pub redline: f32,
+    /// -1 reverse, 0 unknown/neutral, 1.. forward gear.
+    pub gear: i32,
+}
+
+static TELEM_RPM: AtomicU32 = AtomicU32::new(0);
+static TELEM_REDLINE: AtomicU32 = AtomicU32::new(0);
+static TELEM_GEAR: AtomicI32 = AtomicI32::new(0);
+static TELEM_AT: AtomicI64 = AtomicI64::new(i64::MIN);
+/// The game's own visibility checks, published from the script tick: whether the last look saw the
+/// gameplay picture (not paused, faded, in a cutscene, loading or on the full map), and when.
+static GAME_VISIBLE: AtomicBool = AtomicBool::new(false);
+static GAME_VIS_AT: AtomicI64 = AtomicI64::new(i64::MIN);
+static GAME_TIMER_VAL: AtomicU32 = AtomicU32::new(u32::MAX);
+static GAME_TIMER_AT: AtomicI64 = AtomicI64::new(i64::MIN);
+static GAME_LAST_WALL: AtomicI64 = AtomicI64::new(i64::MIN);
+static GAME_SLOW_SINCE: AtomicI64 = AtomicI64::new(0);
+/// The HUD components currently registered (hash -> component), read-only (see the game's
+/// `Hud_PauseOrShopMenuShown`); logged on visibility changes to identify new overlays.
+const HUD_COMPONENTS_MANAGER: usize = 0x0999_ABD8;
+/// Until when the speedometer stays hidden after a menu control was last held, and after a
+/// protagonist switch was last seen: the wheel's UI lingers a moment past the hold and before the
+/// switch's own state takes over.
+static MENU_HELD_UNTIL: AtomicI64 = AtomicI64::new(0);
+static SWITCH_HIDDEN_UNTIL: AtomicI64 = AtomicI64::new(0);
+
+fn hud_component_hashes(base: u64) -> Vec<u32> {
+    let mut out = Vec::new();
+    let Some(mgr) = read::<u64>(base + HUD_COMPONENTS_MANAGER as u64) else { return out };
+    if mgr == 0 {
+        return out;
+    }
+    let Some(count) = read::<u16>(mgr + 0x28) else { return out };
+    let Some(entries) = read::<u64>(mgr + 0x20) else { return out };
+    if entries == 0 {
+        return out;
+    }
+    for i in 0..(count as usize).min(96) {
+        if let Some(h) = read::<u32>(entries + 16 * i as u64) {
+            out.push(h);
+        }
+    }
+    out
+}
+
+/// The speedometer's telemetry, while it is fresh (the script tick is still running and in a car).
+pub fn hud_telemetry() -> Option<HudTelemetry> {
+    let now = since_epoch_ms();
+    if now.saturating_sub(TELEM_AT.load(Ordering::Relaxed)) > 300
+        || now.saturating_sub(SPEED_AT.load(Ordering::Relaxed)) > 300
+    {
+        return None;
+    }
+    let redline = f32::from_bits(TELEM_REDLINE.load(Ordering::Relaxed));
+    if !(1000.0..=25000.0).contains(&redline) {
+        return None;
+    }
+    let rpm = f32::from_bits(TELEM_RPM.load(Ordering::Relaxed));
+    if !rpm.is_finite() || !(0.0..=40000.0).contains(&rpm) {
+        return None;
+    }
+    Some(HudTelemetry {
+        speed_mps: f32::from_bits(SPEED.load(Ordering::Relaxed) as u32),
+        rpm,
+        redline,
+        gear: TELEM_GEAR.load(Ordering::Relaxed),
+    })
+}
+
+/// Whether the game's own checks say the driving picture is showing (and the script tick is still
+/// publishing them).
+pub fn hud_visible() -> bool {
+    let now = since_epoch_ms();
+    GAME_VISIBLE.load(Ordering::Relaxed)
+        && now.saturating_sub(GAME_VIS_AT.load(Ordering::Relaxed)) < 500
+}
+
+/// Whether the game's full-screen map movie is in its draw list now (DriveHUD's method, read-only).
+fn full_map_shown() -> bool {
+    let base = BASE.load(Ordering::Relaxed) as u64;
+    let lock = base + DRAW_LIST_LOCK as u64;
+    if call_rva(LOCK_ENTER, lock).is_none() {
+        return false;
+    }
+    let list = base + DRAW_LIST as u64;
+    let shown = (|| {
+        let count = read::<u32>(list + 4).unwrap_or(0).min(256) as usize;
+        let items = read::<u64>(list + 8)?;
+        if count == 0 || items == 0 {
+            return Some(false);
+        }
+        let vtable = base + MOVIE_COMPONENT_VTABLE as u64;
+        for i in 0..count {
+            let Some(c) = read::<u64>(items + 8 * i as u64) else { continue };
+            if c == 0 || read::<u64>(c) != Some(vtable) {
+                continue;
+            }
+            let Some(at) = read::<u64>(c + MOVIE_NAME as u64) else { continue };
+            if at == 0 {
+                continue;
+            }
+            let mut name = [0u8; 20];
+            if read_bytes(at, &mut name) && name.starts_with(b"map_scripted_movie\0") {
+                return Some(true);
+            }
+        }
+        Some(false)
+    })()
+    .unwrap_or(false);
+    let _ = call_rva(LOCK_LEAVE, lock);
+    shown
+}
+
+fn call_rva(rva: usize, a: u64) -> Option<u64> {
+    // SAFETY: a function of this build taking one argument, under the route's exception guard.
+    unsafe { guarded(BASE.load(Ordering::Relaxed) + rva, a as usize, 0) }.ok()
+}
+
+fn vis_bool(index: usize) -> Option<bool> {
+    if VIS_OK.load(Ordering::Relaxed) & (1 << index) == 0 {
+        return None;
+    }
+    call(VISIBILITY_NATIVES[index], &[]).ok().map(|r| r[0] & 0xff != 0)
+}
+
+/// Whether a menu-opening control is held: the character-switch wheel (D-Pad Down on a pad;
+/// Down/Z on the keyboard, per the runner's bindings; also D-Pad Right + RB), the weapon wheel
+/// (LB / Tab), the item/radio wheel (D-Pad Left), the camera/context menu (D-Pad Right) or the
+/// phone (D-Pad Up). The game's own HUD hides during these holds; so does the speedometer.
+fn game_menu_held() -> bool {
+    let key = crate::input::key_down;
+    let keyboard = key(0x09) // Tab: weapon wheel
+        || ((key(0x27) || key(b'E' as usize)) && key(b'Q' as usize))
+        || key(0x25)
+        || key(0x28)
+        || key(b'Z' as usize)
+        || key(0x26);
+    let mut pad = false;
+    // SAFETY: XInput queries a controller slot; a missing pad is simply an error result.
+    unsafe {
+        use windows::Win32::UI::Input::XboxController::{
+            XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
+            XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER,
+            XINPUT_STATE, XInputGetState,
+        };
+        for slot in 0..4u32 {
+            let mut state = XINPUT_STATE::default();
+            if XInputGetState(slot, &mut state) == 0 {
+                let b = state.Gamepad.wButtons.0;
+                let switch = (b & XINPUT_GAMEPAD_DPAD_RIGHT.0) != 0
+                    && (b & XINPUT_GAMEPAD_RIGHT_SHOULDER.0) != 0;
+                if switch
+                    || (b & XINPUT_GAMEPAD_LEFT_SHOULDER.0) != 0
+                    || (b & XINPUT_GAMEPAD_DPAD_LEFT.0) != 0
+                    || (b & XINPUT_GAMEPAD_DPAD_DOWN.0) != 0
+                    || (b & XINPUT_GAMEPAD_DPAD_UP.0) != 0
+                {
+                    pad = true;
+                    break;
+                }
+            }
+        }
+    }
+    keyboard || pad
+}
+
+/// Publishes whether the game's driving picture is showing now: gameplay camera rendering, not faded
+/// out, faded in, no cutscene, no busy spinner, no pause/shop menu, no protagonist switch, not in
+/// slow motion (the character wheel), the game timer moving, not on the full map, no menu held.
+fn publish_visibility(now_ms: i64) {
+    let base = BASE.load(Ordering::Relaxed) as u64;
+    let gameplay = vis_bool(0).unwrap_or(true);
+    let faded_out = vis_bool(1).unwrap_or(false);
+    let faded_in = vis_bool(2).unwrap_or(true);
+    let cutscene = vis_bool(3).unwrap_or(false);
+    let spinner = vis_bool(4).unwrap_or(false);
+    let pause_component = PAUSE_MENU_OK.load(Ordering::Relaxed)
+        && call_rva(HUD_PAUSE_OR_SHOP_MENU, 0).is_some_and(|r| r & 0xff != 0);
+    let paused = pause_component
+        || [PAUSED_BY_PLAYER, PAUSED_BY_MENU]
+            .iter()
+            .any(|&off| read::<u8>(base + off as u64).is_some_and(|b| b != 0));
+    let switching_now = read::<u8>(base + PLAYER_SWITCH_IN_PROGRESS as u64).is_some_and(|b| b != 0);
+    if switching_now {
+        SWITCH_HIDDEN_UNTIL.store(now_ms + 400, Ordering::Relaxed);
+    }
+    let switching = switching_now || now_ms < SWITCH_HIDDEN_UNTIL.load(Ordering::Relaxed);
+    let (alive, slow) = match read::<u32>(base + GAME_TIMER as u64) {
+        Some(timer) => {
+            let prev_timer = GAME_TIMER_VAL.swap(timer, Ordering::Relaxed);
+            if prev_timer != timer {
+                GAME_TIMER_AT.store(now_ms, Ordering::Relaxed);
+            }
+            let prev_wall = GAME_LAST_WALL.swap(now_ms, Ordering::Relaxed);
+            if prev_wall != i64::MIN {
+                let wall = now_ms - prev_wall;
+                if (5..=600).contains(&wall) {
+                    let game = timer.wrapping_sub(prev_timer) as i64;
+                    if (game as f64) < (wall as f64) * 0.55 {
+                        if GAME_SLOW_SINCE.load(Ordering::Relaxed) == 0 {
+                            GAME_SLOW_SINCE.store(now_ms, Ordering::Relaxed);
+                        }
+                    } else {
+                        GAME_SLOW_SINCE.store(0, Ordering::Relaxed);
+                    }
+                } else {
+                    GAME_SLOW_SINCE.store(0, Ordering::Relaxed);
+                }
+            }
+            let slow_since = GAME_SLOW_SINCE.load(Ordering::Relaxed);
+            (
+                now_ms.saturating_sub(GAME_TIMER_AT.load(Ordering::Relaxed)) < 350,
+                slow_since != 0 && now_ms.saturating_sub(slow_since) >= 120,
+            )
+        }
+        None => (true, false),
+    };
+    let held_now = !crate::vehmenu::is_open() && game_menu_held();
+    if held_now {
+        MENU_HELD_UNTIL.store(now_ms + 300, Ordering::Relaxed);
+    }
+    let menu_held = held_now || now_ms < MENU_HELD_UNTIL.load(Ordering::Relaxed);
+    let map = full_map_shown();
+    let visible = gameplay
+        && faded_in
+        && !faded_out
+        && !cutscene
+        && !spinner
+        && !paused
+        && !switching
+        && !slow
+        && !menu_held
+        && alive
+        && !map;
+    static LAST_VISIBLE: AtomicBool = AtomicBool::new(false);
+    if LAST_VISIBLE.swap(visible, Ordering::Relaxed) != visible {
+        let components: Vec<String> =
+            hud_component_hashes(base).iter().map(|h| format!("{h:08x}")).collect();
+        tracing::info!(
+            visible,
+            gameplay,
+            faded_in,
+            faded_out,
+            cutscene,
+            spinner,
+            paused,
+            switching,
+            slow,
+            menu_held,
+            alive,
+            map,
+            components = %components.join(","),
+            "horizon: speedometer visibility"
+        );
+    }
+    GAME_VISIBLE.store(visible, Ordering::Relaxed);
+    GAME_VIS_AT.store(now_ms, Ordering::Relaxed);
+}
+
 /// What the menu's own per-tick work costs while a car is driven: a drive's hitches would show here.
 static DRIVE_TICKS: AtomicU64 = AtomicU64::new(0);
 static DRIVE_CARS: AtomicU64 = AtomicU64::new(0);
@@ -867,6 +1224,13 @@ fn idle_look() {
     }
     let Ok(Some(v)) = my_vehicle() else {
         IN_CAR.store(false, Ordering::Relaxed);
+        TELEM_AT.store(i64::MIN, Ordering::Relaxed);
+        GAME_VISIBLE.store(false, Ordering::Relaxed);
+        GAME_LAST_WALL.store(i64::MIN, Ordering::Relaxed);
+        GAME_SLOW_SINCE.store(0, Ordering::Relaxed);
+        GAME_TIMER_VAL.store(u32::MAX, Ordering::Relaxed);
+        MENU_HELD_UNTIL.store(0, Ordering::Relaxed);
+        SWITCH_HIDDEN_UNTIL.store(0, Ordering::Relaxed);
         handling::leave();
         *ENTERED.lock().unwrap_or_else(|e| e.into_inner()) = None;
         carvol::tick(None);
@@ -891,6 +1255,15 @@ fn idle_look() {
         note_steps([tune, 0, 0, 0, 0, 0]);
         return;
     }
+    // The speedometer's snapshot: live engine / gearbox readings and the game's own visibility checks.
+    let now_ms = since_epoch_ms();
+    if let Some(live) = handling::live(v) {
+        TELEM_RPM.store(live.rpm.to_bits(), Ordering::Relaxed);
+        TELEM_REDLINE.store(live.redline.to_bits(), Ordering::Relaxed);
+        TELEM_GEAR.store(live.gear, Ordering::Relaxed);
+        TELEM_AT.store(now_ms, Ordering::Relaxed);
+    }
+    publish_visibility(now_ms);
     static STEP: AtomicU64 = AtomicU64::new(0);
     let step = STEP.fetch_add(1, Ordering::Relaxed) % 3;
     let at = Instant::now();
