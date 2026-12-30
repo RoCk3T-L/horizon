@@ -32,6 +32,7 @@ pub fn take_look_cost() -> (u64, u64, u64) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Group {
     General,
+    Speedometer,
     DriveGrip,
     TireGrip,
     Width,
@@ -66,6 +67,9 @@ enum Row {
     PresetSave,
     Language,
     Speedometer,
+    SpeedoOffsetX,
+    SpeedoOffsetY,
+    SpeedoSize,
 }
 
 /// The forward gears the car has, or 8 while its gearbox has not been read yet.
@@ -172,7 +176,11 @@ fn rows() -> Vec<(Row, Option<&'static str>)> {
         (Row::PresetSave, None),
         (Row::Group(Group::General), Some("SETTINGS")),
         (Row::Language, None),
+        (Row::Group(Group::Speedometer), None),
         (Row::Speedometer, None),
+        (Row::SpeedoOffsetX, None),
+        (Row::SpeedoOffsetY, None),
+        (Row::SpeedoSize, None),
     ]);
     r
 }
@@ -185,6 +193,7 @@ fn group_name(g: Group) -> &'static str {
     let t = lang::t();
     match g {
         Group::General => t.group_general,
+        Group::Speedometer => t.group_speedometer,
         Group::DriveGrip => t.h_drive_grip,
         Group::TireGrip => t.group_grip,
         Group::Width => t.w_width,
@@ -695,6 +704,18 @@ fn act_on(m: &mut Menu, act: u32) {
         crate::horizon_tune::step_speedometer(act & RIGHT != 0);
         return;
     }
+    if row == Some(Row::SpeedoOffsetX) && act & (LEFT | RIGHT) != 0 {
+        crate::horizon_tune::step_speedo_offset_x(act & RIGHT != 0);
+        return;
+    }
+    if row == Some(Row::SpeedoOffsetY) && act & (LEFT | RIGHT) != 0 {
+        crate::horizon_tune::step_speedo_offset_y(act & RIGHT != 0);
+        return;
+    }
+    if row == Some(Row::SpeedoSize) && act & (LEFT | RIGHT) != 0 {
+        crate::horizon_tune::step_speedo_size(act & RIGHT != 0);
+        return;
+    }
     // Left / Right on a tune row change it.
     if let Some(Row::Handling(h)) = row
         && act & (LEFT | RIGHT) != 0
@@ -888,7 +909,50 @@ fn row_of(i: usize, setup: &crate::horizon_tune::Setup) -> (String, Right) {
                 .to_owned(),
             ),
         ),
+        Row::SpeedoOffsetX => {
+            let v = crate::speedo::offset_x();
+            (
+                t.row_speedo_offset_x.to_owned(),
+                Right::Tune(
+                    signed(v),
+                    v != 0,
+                    share(v as f32, crate::speedo::OFFSET_X_MIN as f32, crate::speedo::OFFSET_X_MAX as f32),
+                ),
+            )
+        }
+        Row::SpeedoOffsetY => {
+            let v = crate::speedo::offset_y();
+            (
+                t.row_speedo_offset_y.to_owned(),
+                Right::Tune(
+                    signed(v),
+                    v != 0,
+                    share(v as f32, crate::speedo::OFFSET_Y_MIN as f32, crate::speedo::OFFSET_Y_MAX as f32),
+                ),
+            )
+        }
+        Row::SpeedoSize => {
+            let pct = crate::speedo::size_percent();
+            (
+                t.row_speedo_size.to_owned(),
+                Right::Tune(
+                    format!("{pct}%"),
+                    pct != 100,
+                    share(pct as f32, crate::speedo::SIZE_MIN as f32, crate::speedo::SIZE_MAX as f32),
+                ),
+            )
+        }
     }
+}
+
+/// A signed offset as the menu shows it ("0", "-120", "+24").
+fn signed(v: i32) -> String {
+    if v > 0 { format!("+{v}") } else { v.to_string() }
+}
+
+/// A value's place between `lo` and `hi`, as a tune row's bar shows it.
+fn share(v: f32, lo: f32, hi: f32) -> f32 {
+    if hi > lo { ((v - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.0 }
 }
 
 /// The menu's look: a racing game's garage list (`crate::fui`, `crate::fstyle`). Timed: it runs on the
@@ -927,7 +991,7 @@ fn look(m: &Menu) {
         for (i, line) in lines.iter().enumerate() {
             out.push(text(x0 + w / 2.0, py + 52.0 + i as f32 * 36.0, 28.0, Face::Title, Align::Centre, WHITE, line.clone()));
         }
-        crate::fui::show(Slot::Menu, Layer { anchor: [0.0, 0.0], scale: 1.0, items: out });
+        crate::fui::show(Slot::Menu, Layer { anchor: [0.0, 0.0], scale: 1.0, offset: [0.0, 0.0], items: out });
         crate::fui::hide(Slot::Prompt);
         return;
     }
@@ -1215,7 +1279,19 @@ fn look(m: &Menu) {
     let on_tune = !list_screen
         && matches!(
             row,
-            Some(Row::Power | Row::Top | Row::Handling(_) | Row::Wheels(_) | Row::Volume | Row::Cam | Row::Language | Row::Speedometer)
+            Some(
+                Row::Power
+                | Row::Top
+                | Row::Handling(_)
+                | Row::Wheels(_)
+                | Row::Volume
+                | Row::Cam
+                | Row::Language
+                | Row::Speedometer
+                | Row::SpeedoOffsetX
+                | Row::SpeedoOffsetY
+                | Row::SpeedoSize,
+            )
         );
     let enter = if m.sounds {
         t.act_pick
@@ -1224,7 +1300,19 @@ fn look(m: &Menu) {
     } else {
         match row {
             Some(Row::EngineSound | Row::PresetsOpen | Row::PresetSave) => t.act_open,
-            Some(Row::Power | Row::Top | Row::Handling(_) | Row::Wheels(_) | Row::Volume | Row::Cam | Row::Language | Row::Speedometer) => "",
+            Some(
+                Row::Power
+                | Row::Top
+                | Row::Handling(_)
+                | Row::Wheels(_)
+                | Row::Volume
+                | Row::Cam
+                | Row::Language
+                | Row::Speedometer
+                | Row::SpeedoOffsetX
+                | Row::SpeedoOffsetY
+                | Row::SpeedoSize,
+            ) => "",
             _ => t.act_select,
         }
     };
@@ -1250,9 +1338,9 @@ fn look(m: &Menu) {
         }
         kx = chip(&mut out, kx, ky, key, does);
     }
-    crate::fui::show(Slot::Menu, Layer { anchor: [0.0, 0.0], scale: 1.0, items: out });
+    crate::fui::show(Slot::Menu, Layer { anchor: [0.0, 0.0], scale: 1.0, offset: [0.0, 0.0], items: out });
     if m.prompt.is_some() {
-        crate::fui::show(Slot::Prompt, Layer { anchor: [0.5, 0.5], scale: 1.0, items: dialog });
+        crate::fui::show(Slot::Prompt, Layer { anchor: [0.5, 0.5], scale: 1.0, offset: [0.0, 0.0], items: dialog });
     } else {
         crate::fui::hide(Slot::Prompt);
     }

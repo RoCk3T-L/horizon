@@ -8,7 +8,7 @@ Vehicle tuning menu for GTA VI, shipped as a standalone ASI plugin.
 
 Press **F4** in game to open the tuning screen and adjust the car you are driving — power, top speed, handling, stance and engine sound — live, with tunes saved per car model. The key is configurable: set `HORIZON_MENU_KEY` to use another one.
 
-The last section, **Settings**, switches the interface language while the game runs (English, Simplified Chinese, Russian, German, French, Spanish, Brazilian Portuguese); the pick is kept in the tunes file for the next start.
+The last section, **Settings**, switches the interface language while the game runs (English, Simplified Chinese, Russian, German, French, Spanish, Brazilian Portuguese), and holds the **Speedometer** group: style (Analogue / Digital / Off), horizontal and vertical offset, and size. Picks are kept in the tunes file for the next start.
 
 > **Supported build**: GTA VI 1.0.2.1 (Xbox Series X|S).
 > Every native the menu calls is located by its offset in that build and verified before use; other builds will not work.
@@ -27,6 +27,7 @@ The last section, **Settings**, switches the interface language while the game r
 | Stance | Ride height and stance |
 | Saved tunes | Kept per car model: a change is written to disk and restored when you get into that car again |
 | Reset to stock | Restore the stock setup, after a confirmation |
+| Speedometer | Analogue / Digital HUD; movable, resizable, and lifts above the game's own bottom-right UI; stays visible in races above the lap, place and time |
 
 ## Install
 
@@ -94,7 +95,7 @@ Reused as-is from REDLINE (GPL-3.0-or-later):
 - `vehmenu` — the tuning menu
 - `horizon_tune` — tune data and strings
 - `fstyle`, `fui` — interface style and drawing (including the HLSL shaders)
-- `bench_route` and its submodules (`handling`, `wheels`, `stance`, `smoke`, `carvol`, `enginesnd`) — the game-side native calls
+- `bench_route` and its submodules (`handling`, `wheels`, `stance`, `smoke`, `hud_probe`, `carvol`, `enginesnd`) — the game-side native calls
 
 Written for this plugin:
 
@@ -115,6 +116,7 @@ Other open-source projects that helped along the way:
 - **ViceHook** ([0x000NULL/vicehook](https://github.com/0x000NULL/vicehook), MIT) — the approach to locating native handlers in the game
 - **Kerosene** ([ACDevkit/Kerosene](https://github.com/ACDevkit/Kerosene), MIT) — references for the game's vehicle components and tuning fields
 - **VISE** ([letilav0/VISE](https://github.com/letilav0/VISE), MIT) — the speedometer's visibility natives and game state checks
+- **DriveHUD** and its bundled **Evail / Z-ROX** ([evaildev/DriveHUD](https://github.com/evaildev/DriveHUD), GPL-3.0) — the approach of asking the game's own HUD movie (`hitTestPoint`) whether the speedometer's corner is occupied, and the build 1.0.2.1 Scaleform layout offsets
 - **Manual 6** ([jackonick/Manual-6](https://github.com/jackonick/Manual-6), GPL-3.0-or-later) — the horsepower reading is taken from its gearbox hook only when the host layer provides it; this standalone plugin does not include it, so the power row falls back to a multiplier
 
 Horizon is not affiliated with or endorsed by Microsoft Corporation. Forza Horizon is a trademark of Microsoft Corporation; the speedometer's layout is inspired by the Forza Horizon HUD and is drawn with our own materials and the fonts listed above.

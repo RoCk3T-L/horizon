@@ -813,7 +813,7 @@ static SPEED: AtomicI64 = AtomicI64::new(0);
 static SPEED_AT: AtomicI64 = AtomicI64::new(i64::MIN);
 static SPEED_EPOCH: OnceLock<Instant> = OnceLock::new();
 
-fn since_epoch_ms() -> i64 {
+pub(crate) fn since_epoch_ms() -> i64 {
     SPEED_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as i64
 }
 
@@ -840,7 +840,7 @@ static TELEM_REDLINE: AtomicU32 = AtomicU32::new(0);
 static TELEM_GEAR: AtomicI32 = AtomicI32::new(0);
 static TELEM_AT: AtomicI64 = AtomicI64::new(i64::MIN);
 /// The game's own visibility checks, published from the script tick: whether the last look saw the
-/// gameplay picture (not paused, faded, in a cutscene, loading or on the full map), and when.
+/// gameplay picture (not paused, faded, in a cutscene, loading, in slow motion or on the full map).
 static GAME_VISIBLE: AtomicBool = AtomicBool::new(false);
 static GAME_VIS_AT: AtomicI64 = AtomicI64::new(i64::MIN);
 static GAME_TIMER_VAL: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -850,10 +850,33 @@ static GAME_SLOW_SINCE: AtomicI64 = AtomicI64::new(0);
 /// The HUD components currently registered (hash -> component), read-only (see the game's
 /// `Hud_PauseOrShopMenuShown`); logged on visibility changes to identify new overlays.
 const HUD_COMPONENTS_MANAGER: usize = 0x0999_ABD8;
-/// Until when the speedometer stays hidden after a menu control was last held, and after a
-/// protagonist switch was last seen: the wheel's UI lingers a moment past the hold and before the
-/// switch's own state takes over.
-static MENU_HELD_UNTIL: AtomicI64 = AtomicI64::new(0);
+/// Known HUD component hashes from the manager's sorted 16-byte table (pause, shop and
+/// quick-select are the entries redline's radial reads; map and photo mode were matched from the
+/// log's component list).
+const HUD_COMPONENT_PAUSE_MENU: u32 = 0x01C4_6AD2;
+const HUD_COMPONENT_SHOP_MENU: u32 = 0x4CE0_2008;
+const HUD_COMPONENT_QUICK_SELECT: u32 = 0x2C79_0E9C;
+const HUD_COMPONENT_MAP: u32 = 0x8646_B488;
+const HUD_COMPONENT_PHOTO_MODE: u32 = 0x4400_59D3;
+/// The progress HUD (mission/challenge progress, checkpoints and timer in the bottom-right
+/// corner, as `joaat("progress")`).
+const HUD_COMPONENT_PROGRESS: u32 = 0x40F5_7733;
+/// Other registered HUD components matched by joaat hash against the game's names.
+const HUD_COMPONENT_ATM: u32 = 0x81B0_0DFB;
+const HUD_COMPONENT_CELLPHONE: u32 = 0xC44A_10D7;
+const HUD_COMPONENT_CELLPHONE_CAMERA: u32 = 0x85F4_84DE;
+const HUD_COMPONENT_CREDITS: u32 = 0xA053_BDA2;
+const HUD_COMPONENT_SETTINGS_MENU: u32 = 0x7241_7E17;
+const HUD_COMPONENT_LAPTOP: u32 = 0x4BE4_6800;
+const HUD_COMPONENT_DRONE_OVERLAY: u32 = 0xD38D_0BCA;
+const HUD_COMPONENT_READ_OVERLAY: u32 = 0xC2DA_7498;
+const HUD_COMPONENT_HELP_MENU: u32 = 0xD18A_333E;
+const HUD_COMPONENT_CONTENT_CARD: u32 = 0x2D2E_312F;
+const HUD_COMPONENT_ARCADE_GAME: u32 = 0x2326_32EB;
+/// The state vtable function of the standard HUD component class (`std_state_vfn` in redline).
+const HUD_COMPONENT_STATE_VFN: usize = 0x04DF_8430;
+/// Until when the speedometer stays hidden after a protagonist switch was last seen: the wheel's
+/// UI lingers a moment past the hold and before the switch's own state takes over.
 static SWITCH_HIDDEN_UNTIL: AtomicI64 = AtomicI64::new(0);
 
 fn hud_component_hashes(base: u64) -> Vec<u32> {
@@ -869,6 +892,83 @@ fn hud_component_hashes(base: u64) -> Vec<u32> {
     }
     for i in 0..(count as usize).min(96) {
         if let Some(h) = read::<u32>(entries + 16 * i as u64) {
+            out.push(h);
+        }
+    }
+    out
+}
+
+/// The registered HUD component with `hash` from the manager's sorted 16-byte table.
+fn hud_component_entry(base: u64, hash: u32) -> Option<u64> {
+    let mgr = read::<u64>(base + HUD_COMPONENTS_MANAGER as u64)?;
+    if mgr == 0 {
+        return None;
+    }
+    let count = read::<u16>(mgr + 0x28)? as usize;
+    let entries = read::<u64>(mgr + 0x20)?;
+    if entries == 0 || count == 0 || count > 4096 {
+        return None;
+    }
+    let (mut lo, mut hi) = (0usize, count);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let h = read::<u32>(entries + 16 * mid as u64)?;
+        if h < hash {
+            lo = mid + 1;
+        } else if h > hash {
+            hi = mid;
+        } else {
+            return read::<u64>(entries + 16 * mid as u64 + 8);
+        }
+    }
+    None
+}
+
+/// Whether a HUD component object is shown: standard class, state 2, not suppressed, and visible
+/// bits (`vis & 2 != 0` or `vis & 1 == 0`), as redline's radial reads them.
+fn hud_component_is_shown(base: u64, comp: u64) -> bool {
+    if comp < 0x1_0000 || comp & 7 != 0 {
+        return false;
+    }
+    let Some(vtbl) = read::<u64>(comp) else { return false };
+    if vtbl < 0x1_0000 || vtbl & 7 != 0 {
+        return false;
+    }
+    if read::<u64>(vtbl + 0x28) != Some(base + HUD_COMPONENT_STATE_VFN as u64) {
+        return false;
+    }
+    if read::<u8>(comp + 0x3a) != Some(2) {
+        return false;
+    }
+    if read::<u16>(comp + 0x38) != Some(0) {
+        return false;
+    }
+    let vis = read::<u32>(comp + 0x34).unwrap_or(0);
+    (vis & 2) != 0 || (vis & 1) == 0
+}
+
+/// Whether the registered HUD component with `hash` is shown now.
+fn hud_component_shown(base: u64, hash: u32) -> bool {
+    hud_component_entry(base, hash).is_some_and(|c| hud_component_is_shown(base, c))
+}
+
+/// The hashes of the registered HUD components that are shown now (for the log: identifies the
+/// component behind a new overlay by comparing logs).
+fn hud_components_shown(base: u64) -> Vec<u32> {
+    let mut out = Vec::new();
+    let Some(mgr) = read::<u64>(base + HUD_COMPONENTS_MANAGER as u64) else { return out };
+    if mgr == 0 {
+        return out;
+    }
+    let Some(count) = read::<u16>(mgr + 0x28) else { return out };
+    let Some(entries) = read::<u64>(mgr + 0x20) else { return out };
+    if entries == 0 {
+        return out;
+    }
+    for i in 0..(count as usize).min(96) {
+        let Some(h) = read::<u32>(entries + 16 * i as u64) else { continue };
+        let Some(c) = read::<u64>(entries + 16 * i as u64 + 8) else { continue };
+        if hud_component_is_shown(base, c) {
             out.push(h);
         }
     }
@@ -907,21 +1007,25 @@ pub fn hud_visible() -> bool {
         && now.saturating_sub(GAME_VIS_AT.load(Ordering::Relaxed)) < 500
 }
 
-/// Whether the game's full-screen map movie is in its draw list now (DriveHUD's method, read-only).
-fn full_map_shown() -> bool {
-    let base = BASE.load(Ordering::Relaxed) as u64;
+/// Movie components whose names belong to the game's HUD layer (the minimap is drawn by `hud`).
+const HUD_MOVIES: [&str; 3] = ["hud", "minimap", "generic_movie"];
+
+fn is_hud_movie(name: &str) -> bool {
+    HUD_MOVIES.contains(&name)
+}
+
+/// The movie components in the game's draw list now, with their names (read-only).
+fn draw_movies(base: u64) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
     let lock = base + DRAW_LIST_LOCK as u64;
     if call_rva(LOCK_ENTER, lock).is_none() {
-        return false;
+        return out;
     }
     let list = base + DRAW_LIST as u64;
-    let shown = (|| {
-        let count = read::<u32>(list + 4).unwrap_or(0).min(256) as usize;
-        let items = read::<u64>(list + 8)?;
-        if count == 0 || items == 0 {
-            return Some(false);
-        }
-        let vtable = base + MOVIE_COMPONENT_VTABLE as u64;
+    let count = read::<u32>(list + 4).unwrap_or(0).min(256) as usize;
+    let items = read::<u64>(list + 8).unwrap_or(0);
+    let vtable = base + MOVIE_COMPONENT_VTABLE as u64;
+    if count > 0 && items != 0 {
         for i in 0..count {
             let Some(c) = read::<u64>(items + 8 * i as u64) else { continue };
             if c == 0 || read::<u64>(c) != Some(vtable) {
@@ -931,16 +1035,53 @@ fn full_map_shown() -> bool {
             if at == 0 {
                 continue;
             }
-            let mut name = [0u8; 20];
-            if read_bytes(at, &mut name) && name.starts_with(b"map_scripted_movie\0") {
-                return Some(true);
+            let mut buf = [0u8; 32];
+            if !read_bytes(at, &mut buf) {
+                continue;
             }
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            out.push((String::from_utf8_lossy(&buf[..len]).into_owned(), c as usize));
         }
-        Some(false)
-    })()
-    .unwrap_or(false);
+    }
     let _ = call_rva(LOCK_LEAVE, lock);
-    shown
+    out
+}
+
+/// The game image's base address, set once the menu's hook is in (0 before).
+pub(crate) fn image_base() -> u64 {
+    BASE.load(Ordering::Relaxed) as u64
+}
+
+/// The movie components from the last clean-picture draw list read: (movie name, component address).
+static LAST_MOVIES: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+pub(crate) fn movie_components() -> Vec<(String, u64)> {
+    LAST_MOVIES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The game's movies in its draw list now (read-only); logged when the set changes, so the names
+/// of full-screen UI movies can be seen in the log. Also keeps the component addresses for the
+/// UI layout work.
+fn movie_names_now(base: u64) -> Vec<String> {
+    let movies = draw_movies(base);
+    let mut names: Vec<String> = movies.iter().map(|(n, _)| n.clone()).filter(|n| !n.is_empty()).collect();
+    names.sort();
+    names.dedup();
+    *LAST_MOVIES.lock().unwrap_or_else(|e| e.into_inner()) =
+        movies.iter().map(|(n, c)| (n.clone(), *c as u64)).collect();
+    let joined = names.join(",");
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    static LAST_AT: AtomicI64 = AtomicI64::new(i64::MIN);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != joined {
+        let now = since_epoch_ms();
+        if now.saturating_sub(LAST_AT.load(Ordering::Relaxed)) >= 1000 {
+            *last = joined.clone();
+            LAST_AT.store(now, Ordering::Relaxed);
+            tracing::info!(movies = %joined, "horizon: game movies on screen");
+        }
+    }
+    names
 }
 
 fn call_rva(rva: usize, a: u64) -> Option<u64> {
@@ -955,51 +1096,9 @@ fn vis_bool(index: usize) -> Option<bool> {
     call(VISIBILITY_NATIVES[index], &[]).ok().map(|r| r[0] & 0xff != 0)
 }
 
-/// Whether a menu-opening control is held: the character-switch wheel (D-Pad Down on a pad;
-/// Down/Z on the keyboard, per the runner's bindings; also D-Pad Right + RB), the weapon wheel
-/// (LB / Tab), the item/radio wheel (D-Pad Left), the camera/context menu (D-Pad Right) or the
-/// phone (D-Pad Up). The game's own HUD hides during these holds; so does the speedometer.
-fn game_menu_held() -> bool {
-    let key = crate::input::key_down;
-    let keyboard = key(0x09) // Tab: weapon wheel
-        || ((key(0x27) || key(b'E' as usize)) && key(b'Q' as usize))
-        || key(0x25)
-        || key(0x28)
-        || key(b'Z' as usize)
-        || key(0x26);
-    let mut pad = false;
-    // SAFETY: XInput queries a controller slot; a missing pad is simply an error result.
-    unsafe {
-        use windows::Win32::UI::Input::XboxController::{
-            XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
-            XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER,
-            XINPUT_STATE, XInputGetState,
-        };
-        for slot in 0..4u32 {
-            let mut state = XINPUT_STATE::default();
-            if XInputGetState(slot, &mut state) == 0 {
-                let b = state.Gamepad.wButtons.0;
-                let switch = (b & XINPUT_GAMEPAD_DPAD_RIGHT.0) != 0
-                    && (b & XINPUT_GAMEPAD_RIGHT_SHOULDER.0) != 0;
-                if switch
-                    || (b & XINPUT_GAMEPAD_LEFT_SHOULDER.0) != 0
-                    || (b & XINPUT_GAMEPAD_DPAD_LEFT.0) != 0
-                    || (b & XINPUT_GAMEPAD_DPAD_DOWN.0) != 0
-                    || (b & XINPUT_GAMEPAD_DPAD_UP.0) != 0
-                {
-                    pad = true;
-                    break;
-                }
-            }
-        }
-    }
-    keyboard || pad
-}
-
-/// Publishes whether the game's driving picture is showing now: gameplay camera rendering, not faded
-/// out, faded in, no cutscene, no busy spinner, no pause/shop menu, no protagonist switch, not in
-/// slow motion (the character wheel), the game timer moving, not on the full map, no menu held.
-fn publish_visibility(now_ms: i64) {
+/// Publishes whether the game's driving picture is showing now and the readable labels of every
+/// scene check that fired (shown top-right by `scene_debug`).
+fn publish_visibility(now_ms: i64) -> bool {
     let base = BASE.load(Ordering::Relaxed) as u64;
     let gameplay = vis_bool(0).unwrap_or(true);
     let faded_out = vis_bool(1).unwrap_or(false);
@@ -1008,10 +1107,15 @@ fn publish_visibility(now_ms: i64) {
     let spinner = vis_bool(4).unwrap_or(false);
     let pause_component = PAUSE_MENU_OK.load(Ordering::Relaxed)
         && call_rva(HUD_PAUSE_OR_SHOP_MENU, 0).is_some_and(|r| r & 0xff != 0);
-    let paused = pause_component
-        || [PAUSED_BY_PLAYER, PAUSED_BY_MENU]
-            .iter()
-            .any(|&off| read::<u8>(base + off as u64).is_some_and(|b| b != 0));
+    let pause_menu = hud_component_shown(base, HUD_COMPONENT_PAUSE_MENU);
+    let shop_menu = hud_component_shown(base, HUD_COMPONENT_SHOP_MENU);
+    let pause_flags = [PAUSED_BY_PLAYER, PAUSED_BY_MENU]
+        .iter()
+        .any(|&off| read::<u8>(base + off as u64).is_some_and(|b| b != 0));
+    let paused = pause_component || pause_menu || shop_menu || pause_flags;
+    let photo_mode = hud_component_shown(base, HUD_COMPONENT_PHOTO_MODE);
+    let quick_select = hud_component_shown(base, HUD_COMPONENT_QUICK_SELECT);
+    let progress_ui = hud_component_shown(base, HUD_COMPONENT_PROGRESS);
     let switching_now = read::<u8>(base + PLAYER_SWITCH_IN_PROGRESS as u64).is_some_and(|b| b != 0);
     if switching_now {
         SWITCH_HIDDEN_UNTIL.store(now_ms + 400, Ordering::Relaxed);
@@ -1047,21 +1151,52 @@ fn publish_visibility(now_ms: i64) {
         }
         None => (true, false),
     };
-    let held_now = !crate::vehmenu::is_open() && game_menu_held();
-    if held_now {
-        MENU_HELD_UNTIL.store(now_ms + 300, Ordering::Relaxed);
-    }
-    let menu_held = held_now || now_ms < MENU_HELD_UNTIL.load(Ordering::Relaxed);
-    let map = full_map_shown();
+    // Every full-screen HUD component the game shows instead of the driving picture: the wheel,
+    // the phone, the menus, photo mode, the map, the ATM/laptop/credits and the reading overlays.
+    // The game's own component state is the accurate signal (the phone stays shown while its
+    // prompts navigate, so the speedometer no longer flickers on navigation keys).
+    const BLOCKING: [u32; 15] = [
+        HUD_COMPONENT_QUICK_SELECT,
+        HUD_COMPONENT_PAUSE_MENU,
+        HUD_COMPONENT_SHOP_MENU,
+        HUD_COMPONENT_PHOTO_MODE,
+        HUD_COMPONENT_MAP,
+        HUD_COMPONENT_ATM,
+        HUD_COMPONENT_CREDITS,
+        HUD_COMPONENT_SETTINGS_MENU,
+        HUD_COMPONENT_LAPTOP,
+        HUD_COMPONENT_DRONE_OVERLAY,
+        HUD_COMPONENT_READ_OVERLAY,
+        HUD_COMPONENT_HELP_MENU,
+        HUD_COMPONENT_CONTENT_CARD,
+        HUD_COMPONENT_CELLPHONE,
+        HUD_COMPONENT_CELLPHONE_CAMERA,
+    ];
+    let blocking_component = BLOCKING.iter().any(|&h| hud_component_shown(base, h));
+    // Reading the draw list takes the game's UI lock, which the game can hold for tens of
+    // milliseconds while the picture is faded, loading or in a cutscene; only read it when the
+    // picture is clean (the earlier 55 ms ticks were exactly this read during a fade/load).
+    let clean_picture = gameplay && faded_in && !faded_out && !cutscene && !spinner;
+    let movies = if clean_picture {
+        movie_names_now(base)
+    } else {
+        Vec::new()
+    };
+    // Anything but the HUD layer (map, phone, results, ...) covers the driving picture; the map's
+    // own component is checked too, in case its movie keeps the HUD layer's name.
+    let map_component = hud_component_shown(base, HUD_COMPONENT_MAP);
+    let map = map_component || movies.iter().any(|n| !is_hud_movie(n));
     let visible = gameplay
         && faded_in
         && !faded_out
         && !cutscene
         && !spinner
         && !paused
+        && !photo_mode
+        && !quick_select
+        && !blocking_component
         && !switching
         && !slow
-        && !menu_held
         && alive
         && !map;
     static LAST_VISIBLE: AtomicBool = AtomicBool::new(false);
@@ -1076,17 +1211,105 @@ fn publish_visibility(now_ms: i64) {
             cutscene,
             spinner,
             paused,
+            photo_mode,
+            quick_select,
+            progress_ui,
             switching,
             slow,
-            menu_held,
+            blocking_component,
             alive,
             map,
+            map_component,
             components = %components.join(","),
+            movies = %movies.join(","),
             "horizon: speedometer visibility"
         );
     }
+    let active = hud_components_shown(base);
+    log_active_components(&active, now_ms);
+
+    // The readable labels of every check that fired, for the top-right readout.
+    let mut labels: Vec<String> = Vec::new();
+    if !gameplay {
+        labels.push("非游戏镜头".to_owned());
+    }
+    if faded_out {
+        labels.push("画面淡出".to_owned());
+    }
+    if !faded_in {
+        labels.push("画面未淡入".to_owned());
+    }
+    if cutscene {
+        labels.push("过场动画".to_owned());
+    }
+    if spinner {
+        labels.push("加载转圈".to_owned());
+    }
+    if pause_component {
+        labels.push("暂停(原生判定)".to_owned());
+    }
+    if pause_flags {
+        labels.push("暂停标记".to_owned());
+    }
+    if switching {
+        labels.push("切换主角".to_owned());
+    }
+    if slow {
+        labels.push("慢动作(减速菜单)".to_owned());
+    }
+    if !alive {
+        labels.push("游戏计时停止".to_owned());
+    }
+    let non_hud: Vec<&str> = movies.iter().filter(|n| !is_hud_movie(n)).map(String::as_str).collect();
+    if !non_hud.is_empty() {
+        labels.push(format!("全屏UI电影: {}", non_hud.join(",")));
+    }
+    for &hash in &active {
+        labels.push(format!("组件: {}", hud_component_label(hash)));
+    }
+    crate::scene_debug::publish_scene(labels);
     GAME_VISIBLE.store(visible, Ordering::Relaxed);
     GAME_VIS_AT.store(now_ms, Ordering::Relaxed);
+    visible
+}
+
+/// The readable name of a registered HUD component hash.
+fn hud_component_label(hash: u32) -> String {
+    match hash {
+        HUD_COMPONENT_PAUSE_MENU => "暂停菜单(pause_menu)".to_owned(),
+        HUD_COMPONENT_SHOP_MENU => "商店菜单(shop_menu)".to_owned(),
+        HUD_COMPONENT_QUICK_SELECT => "快捷轮盘(hud_quick_select)".to_owned(),
+        HUD_COMPONENT_MAP => "地图(map)".to_owned(),
+        HUD_COMPONENT_PHOTO_MODE => "照片模式(photo_mode)".to_owned(),
+        HUD_COMPONENT_PROGRESS => "进度(progress)".to_owned(),
+        HUD_COMPONENT_ATM => "自动取款机(atm)".to_owned(),
+        HUD_COMPONENT_CELLPHONE => "手机(cellphone)".to_owned(),
+        HUD_COMPONENT_CELLPHONE_CAMERA => "手机相机(cellphone_camera)".to_owned(),
+        HUD_COMPONENT_CREDITS => "制作名单(credits)".to_owned(),
+        HUD_COMPONENT_SETTINGS_MENU => "设置菜单(settings_menu)".to_owned(),
+        HUD_COMPONENT_LAPTOP => "笔记本电脑(Laptop)".to_owned(),
+        HUD_COMPONENT_DRONE_OVERLAY => "无人机覆盖(drone_overlay)".to_owned(),
+        HUD_COMPONENT_READ_OVERLAY => "阅读覆盖(read_overlay)".to_owned(),
+        HUD_COMPONENT_HELP_MENU => "帮助菜单(help_menu)".to_owned(),
+        HUD_COMPONENT_CONTENT_CARD => "内容卡片(content_card)".to_owned(),
+        HUD_COMPONENT_ARCADE_GAME => "街机游戏(arcade_game)".to_owned(),
+        _ => format!("未知组件 0x{hash:08x}"),
+    }
+}
+
+/// Logs the set of shown HUD components when it changes (at most once a second), so a new overlay
+/// can be identified by its hash in the log.
+fn log_active_components(active: &[u32], now_ms: i64) {
+    let joined: Vec<String> = active.iter().map(|h| format!("{h:08x}")).collect();
+    let joined = joined.join(",");
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    static LAST_AT: AtomicI64 = AtomicI64::new(i64::MIN);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != joined && now_ms.saturating_sub(LAST_AT.load(Ordering::Relaxed)) >= 1000 {
+        *last = joined.clone();
+        LAST_AT.store(now_ms, Ordering::Relaxed);
+        tracing::info!(active = %joined, "horizon: HUD components shown");
+    }
 }
 
 /// What the menu's own per-tick work costs while a car is driven: a drive's hitches would show here.
@@ -1222,17 +1445,20 @@ fn idle_look() {
         }
         *last = Some(now);
     }
+    let now_ms = since_epoch_ms();
     let Ok(Some(v)) = my_vehicle() else {
         IN_CAR.store(false, Ordering::Relaxed);
         TELEM_AT.store(i64::MIN, Ordering::Relaxed);
-        GAME_VISIBLE.store(false, Ordering::Relaxed);
         GAME_LAST_WALL.store(i64::MIN, Ordering::Relaxed);
         GAME_SLOW_SINCE.store(0, Ordering::Relaxed);
         GAME_TIMER_VAL.store(u32::MAX, Ordering::Relaxed);
-        MENU_HELD_UNTIL.store(0, Ordering::Relaxed);
         SWITCH_HIDDEN_UNTIL.store(0, Ordering::Relaxed);
         handling::leave();
         *ENTERED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // The scene checks read the game's HUD and are only run in a car: on foot they were
+        // measured at 60 ms a tick while the game was loading/driving its own UI.
+        crate::scene_debug::publish_scene(Vec::new());
+        crate::ui_reserve::tick(now_ms);
         carvol::tick(None);
         smoke::tick(None, None);
         return;
@@ -1255,8 +1481,8 @@ fn idle_look() {
         note_steps([tune, 0, 0, 0, 0, 0]);
         return;
     }
-    // The speedometer's snapshot: live engine / gearbox readings and the game's own visibility checks.
-    let now_ms = since_epoch_ms();
+    // The speedometer's snapshot: live engine / gearbox readings, and the scene checks for the
+    // top-right readout.
     if let Some(live) = handling::live(v) {
         TELEM_RPM.store(live.rpm.to_bits(), Ordering::Relaxed);
         TELEM_REDLINE.store(live.redline.to_bits(), Ordering::Relaxed);
@@ -1264,6 +1490,7 @@ fn idle_look() {
         TELEM_AT.store(now_ms, Ordering::Relaxed);
     }
     publish_visibility(now_ms);
+    crate::ui_reserve::tick(now_ms);
     static STEP: AtomicU64 = AtomicU64::new(0);
     let step = STEP.fetch_add(1, Ordering::Relaxed) % 3;
     let at = Instant::now();
@@ -1371,8 +1598,8 @@ mod tests {
     #[test]
     fn a_fault_in_a_guarded_call_is_caught() {
         unsafe extern "system" fn fault(_: usize, _: usize) -> u64 {
-            // SAFETY: deliberately unmapped; the guard is what is tested.
-            unsafe { std::ptr::read_volatile(1 as *const u64) }
+            // SAFETY: deliberately unmapped (and aligned, so debug checks do not fire first); the guard is what is tested.
+            unsafe { std::ptr::read_volatile(0xdead_beef0 as *const u64) }
         }
         // SAFETY: deliberately faults; the guard catches it.
         let caught = unsafe { guarded(fault as *const () as usize, 0, 0) };

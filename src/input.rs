@@ -311,6 +311,10 @@ pub fn pump() {
         }
         // The speedometer HUD follows the game's picture and telemetry every frame.
         crate::speedo::frame();
+        // The game's own bottom-right UI is lifted above the gauge for the frame about to be drawn.
+        crate::ui_reserve::apply_frame();
+        // The scene-detection readout sits above everything, even while the gauge is hidden.
+        crate::scene_debug::frame();
         static OPEN: AtomicBool = AtomicBool::new(false);
         let open = crate::vehmenu::is_open();
         if OPEN.swap(open, Ordering::Relaxed) != open {

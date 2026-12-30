@@ -12,7 +12,7 @@
 //! and plain boxes.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::bench_route::HudTelemetry;
@@ -23,6 +23,18 @@ const MPH_PER_MPS: f32 = 2.236_936;
 const MAGENTA: [f32; 4] = [1.0, 0.0, 136.0 / 255.0, 1.0];
 const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 const MARGIN: f32 = 28.0;
+
+/// Where the speedometer may be moved from its corner, in 1080-line units: horizontal positive to
+/// the right, vertical positive down (negative moves it away from the corner).
+pub const OFFSET_X_MIN: i32 = -1600;
+pub const OFFSET_X_MAX: i32 = 24;
+pub const OFFSET_Y_MIN: i32 = -800;
+pub const OFFSET_Y_MAX: i32 = 24;
+pub const OFFSET_STEP: i32 = 8;
+/// The gauge's size, in percent of its designed size.
+pub const SIZE_MIN: u32 = 80;
+pub const SIZE_MAX: u32 = 150;
+pub const SIZE_STEP: u32 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
@@ -63,6 +75,9 @@ impl Style {
 }
 
 static STYLE: AtomicU8 = AtomicU8::new(Style::Analogue as u8);
+static OFFSET_X: AtomicI32 = AtomicI32::new(0);
+static OFFSET_Y: AtomicI32 = AtomicI32::new(0);
+static SIZE: AtomicU32 = AtomicU32::new(100);
 
 pub fn style() -> Style {
     match STYLE.load(Ordering::Relaxed) {
@@ -75,6 +90,53 @@ pub fn style() -> Style {
 pub fn set_style(style: Style) {
     STYLE.store(style as u8, Ordering::Relaxed);
 }
+
+pub fn offset_x() -> i32 {
+    OFFSET_X.load(Ordering::Relaxed)
+}
+
+pub fn set_offset_x(v: i32) {
+    OFFSET_X.store(v.clamp(OFFSET_X_MIN, OFFSET_X_MAX), Ordering::Relaxed);
+}
+
+pub fn step_offset_x(up: bool) {
+    set_offset_x(offset_x() + if up { OFFSET_STEP } else { -OFFSET_STEP });
+}
+
+pub fn offset_y() -> i32 {
+    OFFSET_Y.load(Ordering::Relaxed)
+}
+
+pub fn set_offset_y(v: i32) {
+    OFFSET_Y.store(v.clamp(OFFSET_Y_MIN, OFFSET_Y_MAX), Ordering::Relaxed);
+}
+
+pub fn step_offset_y(up: bool) {
+    set_offset_y(offset_y() + if up { OFFSET_STEP } else { -OFFSET_STEP });
+}
+
+pub fn size_percent() -> u32 {
+    SIZE.load(Ordering::Relaxed)
+}
+
+pub fn set_size_percent(v: u32) {
+    SIZE.store(v.clamp(SIZE_MIN, SIZE_MAX), Ordering::Relaxed);
+}
+
+pub fn step_size(up: bool) {
+    let v = size_percent();
+    set_size_percent(if up { v.saturating_add(SIZE_STEP) } else { v.saturating_sub(SIZE_STEP) });
+}
+
+/// The gauge's own box in 1080-line units from the bottom-right corner: (left, top, right, bottom).
+fn box_bounds(style: Style) -> Option<(f32, f32, f32, f32)> {
+    match style {
+        Style::Analogue => Some((-(288.0 + MARGIN), -(288.0 + MARGIN), -MARGIN, -MARGIN)),
+        Style::Digital => Some((-(302.0 + MARGIN) - 14.5, -(160.0 + MARGIN), -MARGIN, -MARGIN)),
+        Style::Off => None,
+    }
+}
+
 
 struct State {
     shown: bool,
@@ -95,6 +157,19 @@ static STATE: Mutex<State> = Mutex::new(State {
     rpm: 0.0,
     prev_needle: None,
 });
+
+/// The distance from the screen's bottom to the top of the gauge, in 1080-line pixels, while it is
+/// shown; 0 when it is off or hidden. Used to lift the game's own bottom-right UI above it.
+pub fn reserve_top_px() -> f32 {
+    let style = style();
+    if style == Style::Off || !crate::bench_route::hud_visible() || !crate::bench_route::in_vehicle() {
+        return 0.0;
+    }
+    let Some((_, bt, _, bb)) = box_bounds(style) else { return 0.0 };
+    let scale = size_percent() as f32 / 100.0;
+    let dy = (offset_y() as f32).clamp(-1080.0 - bt * scale, -bb * scale);
+    -(dy + bt * scale)
+}
 
 /// One look, once a presented frame: keeps the HUD layer in step with the telemetry and visibility.
 pub fn frame() {
@@ -122,7 +197,7 @@ pub fn frame() {
     st.last = Some(now);
     let target_speed = tel.speed_mps.clamp(0.0, 500.0);
     let target_rpm = tel.rpm.clamp(0.0, 40000.0);
-    let reset = !st.shown || st.style != style || dt <= 0.0;
+    let reset = st.style != style || dt <= 0.0;
     if reset {
         st.speed = target_speed;
         st.rpm = target_rpm;
@@ -134,19 +209,35 @@ pub fn frame() {
         st.rpm += (target_rpm - st.rpm) * kr;
     }
     st.style = style;
-    let mut out = Vec::with_capacity(32);
+    let scale = size_percent() as f32 / 100.0;
+    let Some((bl, bt, br, bb)) = box_bounds(style) else {
+        hide(&mut st);
+        return;
+    };
+    // The output's size in 1080-line units; before the first present is seen, assume 16:9.
+    let out = crate::fui::output_size().unwrap_or([1920, 1080]);
+    let k0 = out[1] as f32 / 1080.0;
+    let screen_w = out[0] as f32 / k0;
+    // The requested offset, clamped so the gauge stays wholly on screen.
+    let dx = (offset_x() as f32).clamp(-screen_w - bl * scale, -br * scale);
+    let dy = (offset_y() as f32).clamp(-1080.0 - bt * scale, -bb * scale);
+
+    let mut out_items = Vec::with_capacity(32);
     match style {
         Style::Analogue => {
-            let angle = analogue(&mut out, &tel, st.speed, st.rpm, st.prev_needle, dt);
+            let angle = analogue(&mut out_items, &tel, st.speed, st.rpm, st.prev_needle, dt);
             st.prev_needle = Some(angle);
         }
         Style::Digital => {
-            digital(&mut out, &tel, st.speed, st.rpm);
+            digital(&mut out_items, &tel, st.speed, st.rpm);
             st.prev_needle = None;
         }
         Style::Off => {}
     }
-    crate::fui::show(Slot::Hud, Layer { anchor: [1.0, 1.0], scale: 1.0, items: out });
+    crate::fui::show(
+        Slot::Hud,
+        Layer { anchor: [1.0, 1.0], scale, offset: [dx, dy], items: out_items },
+    );
     st.shown = true;
 }
 
@@ -611,5 +702,40 @@ mod tests {
 
     fn escape(s: &str) -> String {
         s.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+
+    #[test]
+    fn offsets_and_size_step_and_clamp() {
+        let (ox, oy, size) = (offset_x(), offset_y(), size_percent());
+        set_offset_x(0);
+        step_offset_x(true);
+        assert_eq!(offset_x(), OFFSET_STEP);
+        set_offset_x(OFFSET_X_MIN);
+        step_offset_x(false);
+        assert_eq!(offset_x(), OFFSET_X_MIN);
+        set_offset_y(OFFSET_Y_MAX);
+        step_offset_y(true);
+        assert_eq!(offset_y(), OFFSET_Y_MAX);
+        set_size_percent(100);
+        step_size(true);
+        assert_eq!(size_percent(), 105);
+        set_size_percent(SIZE_MAX);
+        step_size(true);
+        assert_eq!(size_percent(), SIZE_MAX);
+        set_size_percent(SIZE_MIN);
+        step_size(false);
+        assert_eq!(size_percent(), SIZE_MIN);
+        set_offset_x(ox);
+        set_offset_y(oy);
+        set_size_percent(size);
+    }
+
+    #[test]
+    fn gauge_boxes_cover_their_drawn_items() {
+        let (al, at, ar, ab) = box_bounds(Style::Analogue).unwrap();
+        assert_eq!((al, at, ar, ab), (-316.0, -316.0, -28.0, -28.0));
+        let (dl, dt, dr, db) = box_bounds(Style::Digital).unwrap();
+        assert_eq!((dl, dt, dr, db), (-344.5, -188.0, -28.0, -28.0));
+        assert!(box_bounds(Style::Off).is_none());
     }
 }

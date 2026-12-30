@@ -6,6 +6,20 @@ contributors (GPL-3.0-or-later); see the Credits section of [README.md](README.m
 
 This file collects the notices for the other third-party works Horizon draws on.
 
+## GPL-3.0 projects
+
+The speedometer's game-HUD corner probe (`src/bench_route/hud_probe.rs`: ActionScript
+`hitTestPoint` on the game's `"hud"` movie, asked at about 10 Hz, and the Scaleform movie layout
+offsets of build 1.0.2.1) follows the interface and build constants of these GPL-3.0 projects:
+
+- **DriveHUD** — https://github.com/evaildev/DriveHUD
+  Copyright (c) 2026 evaildev and the DriveHUD contributors (GPL-3.0)
+- **Evail / Z-ROX** (bundled in DriveHUD under `evail/`) — https://github.com/evaildev/DriveHUD/tree/main/evail
+  Copyright (c) 2026 evaildev and the Evail contributors (GPL-3.0)
+
+They are licensed under the GNU General Public License v3.0; the license text is the same as this
+project's ([LICENSE.txt](LICENSE.txt)).
+
 ## MIT-licensed projects
 
 The following projects are used under the MIT License. The copyright lines belong to each project

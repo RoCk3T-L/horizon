@@ -7,9 +7,10 @@ oblique cut; the 1 and 4 are taken from Noto Sans Italic, whose shapes sit close
 HUD). Faces 0-1 come from Fira Sans Condensed and Noto Sans SC; face 2 comes from Archivo and
 Noto Sans. All are under the SIL Open Font License 1.1 (FONT-OFL.txt).
 
-The characters are ASCII, plus every non-ASCII character in src/lang.rs (so a translation's new
-letters are picked up by re-running this); face 2 only carries the HUD's own characters.
-Glyphs are drawn at EMS pixels with a PAD border; the shader shrinks them.
+The characters are ASCII, plus every non-ASCII character in the Rust sources under src (so a
+translation's or debug readout's new letters are picked up by re-running this); face 2 only
+carries the HUD's own characters. Glyphs are drawn at EMS pixels with a PAD border; the shader
+shrinks them.
 
     python3 make_atlas.py <dir with the Fira TTFs, Archivo Italic and Noto Sans Italic> <Noto Sans SC TTF> [src/lang.rs]
 """
@@ -85,9 +86,14 @@ def lz4_compress(data):
 
 
 def charset(lang_rs):
-    """ASCII, and what the interface's words in `lang_rs` need beyond it."""
-    with open(lang_rs, encoding="utf-8") as f:
-        text = f.read()
+    """ASCII, and every non-ASCII character in the Rust sources under src."""
+    src = os.path.dirname(os.path.abspath(lang_rs))
+    text = ""
+    for root, _, names in os.walk(src):
+        for name in names:
+            if name.endswith(".rs"):
+                with open(os.path.join(root, name), encoding="utf-8") as f:
+                    text += f.read()
     chars = {chr(c) for c in range(32, 127)}
     chars |= {ch for ch in text if ord(ch) >= 128}
     return sorted(chars)

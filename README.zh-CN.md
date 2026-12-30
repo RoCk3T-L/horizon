@@ -8,7 +8,7 @@ GTA VI 的载具调校菜单，以独立 ASI 插件形式运行。
 
 游戏中按 **F4** 打开调校界面，实时修改当前驾驶载具的动力、极速、操控、姿态与引擎声音，并按车型保存调校方案。按键可配置：设置 `HORIZON_MENU_KEY` 可换成其他键。
 
-最后一个分区 **设置** 可在游戏运行中切换界面语言（英文、简体中文、俄语、德语、法语、西班牙语、巴西葡语），选择会记入调校存档，下次启动沿用。
+最后一个分区 **设置** 可在游戏运行中切换界面语言（英文、简体中文、俄语、德语、法语、西班牙语、巴西葡语），并提供 **速度表** 分组：样式（模拟 / 数字 / 关闭）、水平与垂直偏移、尺寸。选择会记入调校存档，下次启动沿用。
 
 > **适用版本**：GTA VI build 1.0.2.1（Xbox Series X|S）。
 > 菜单调用的原生函数按该 build 的偏移定位并逐项校验，其他版本无法工作。
@@ -27,6 +27,7 @@ GTA VI 的载具调校菜单，以独立 ASI 插件形式运行。
 | Stance | 车身姿态 |
 | Saved tunes | 按车型自动保留：改动写入磁盘，下次进入同款车时自动恢复 |
 | Reset to stock | 还原原厂设置，执行前先确认 |
+| Speedometer | 模拟 / 数字速度表 HUD；可移动、可缩放，并在游戏自身右下角 UI 出现时自动上抬；竞速模式下保持可见并抬到圈数、名次、时间上方 |
 
 ## 安装
 
@@ -94,7 +95,7 @@ cargo build --release
 - `vehmenu` — 调校菜单
 - `horizon_tune` — 调校数据与文案
 - `fstyle`、`fui` — 界面样式与绘制（含 HLSL 着色器）
-- `bench_route` 及其子模块（`handling`、`wheels`、`stance`、`smoke`、`carvol`、`enginesnd`）— 游戏侧原生调用
+- `bench_route` 及其子模块（`handling`、`wheels`、`stance`、`smoke`、`hud_probe`、`carvol`、`enginesnd`）— 游戏侧原生调用
 
 为本插件自行实现的部分：
 
@@ -115,6 +116,7 @@ REDLINE 本身也建立在此前社区工作的基础上，同样向这些作者
 - **ViceHook**（[0x000NULL/vicehook](https://github.com/0x000NULL/vicehook)，MIT）— 游戏中定位原生函数处理器的思路
 - **Kerosene**（[ACDevkit/Kerosene](https://github.com/ACDevkit/Kerosene)，MIT）— 车辆组件与调校字段的参考资料
 - **VISE**（[letilav0/VISE](https://github.com/letilav0/VISE)，MIT）— 速度表的可见性原生函数与游戏状态检测
+- **DriveHUD** 及其内置的 **Evail / Z-ROX**（[evaildev/DriveHUD](https://github.com/evaildev/DriveHUD)，GPL-3.0）— 通过询问游戏自身 HUD movie（`hitTestPoint`）判断速度表所在角落是否被占用的思路，以及 build 1.0.2.1 的 Scaleform 布局偏移
 - **Manual 6**（[jackonick/Manual-6](https://github.com/jackonick/Manual-6)，GPL-3.0-or-later）— 仅当宿主层提供其变速箱钩子时才读取原厂马力；本独立插件不包含该钩子，因此功率项会退回倍率模式
 
 Horizon 与 Microsoft Corporation 无隶属或背书关系。Forza Horizon 是 Microsoft Corporation 的商标；速度表布局参考了 Forza Horizon 的 HUD，但使用本项目自绘的材质与上述字体实现。

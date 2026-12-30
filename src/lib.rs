@@ -22,9 +22,11 @@ mod log;
 mod manual_gearbox;
 mod overlay;
 mod horizon_tune;
+mod scene_debug;
 mod settings;
 mod speedo;
 mod title;
+mod ui_reserve;
 mod vehmenu;
 
 use std::ffi::c_void;

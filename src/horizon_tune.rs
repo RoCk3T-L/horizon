@@ -150,6 +150,18 @@ fn load() -> State {
             if let Some(style) = crate::speedo::Style::from_code(v.trim()) {
                 crate::speedo::set_style(style);
             }
+        } else if let Some(v) = line.strip_prefix("speedo_x=") {
+            if let Ok(x) = v.trim().parse::<i32>() {
+                crate::speedo::set_offset_x(x);
+            }
+        } else if let Some(v) = line.strip_prefix("speedo_y=") {
+            if let Ok(y) = v.trim().parse::<i32>() {
+                crate::speedo::set_offset_y(y);
+            }
+        } else if let Some(v) = line.strip_prefix("speedo_size=") {
+            if let Ok(size) = v.trim().parse::<u32>() {
+                crate::speedo::set_size_percent(size);
+            }
         } else if let Some(rest) = line.strip_prefix("car ") {
             let mut parts = rest.split_whitespace();
             let Some(model) = parts.next().and_then(parse_model) else { continue };
@@ -371,12 +383,15 @@ fn write(st: &State) {
     let Some(path) = path() else { return };
     let mut out = String::from("# HORIZON saved tunes: one car model a line (hp: engine power asked; top: mph added)\n");
     out += &format!(
-        "autoload={}\nautosave={}\nsmoke={}\nlang={}\nspeedo={}\n",
+        "autoload={}\nautosave={}\nsmoke={}\nlang={}\nspeedo={}\nspeedo_x={}\nspeedo_y={}\nspeedo_size={}\n",
         u8::from(st.autoload),
         u8::from(st.autosave),
         crate::bench_route::smoke::level(),
         crate::lang::lang().code(),
-        crate::speedo::style().code()
+        crate::speedo::style().code(),
+        crate::speedo::offset_x(),
+        crate::speedo::offset_y(),
+        crate::speedo::size_percent()
     );
     for (model, s) in &st.saved {
         out += &format!("car {model:#018x} {} # {}\n", setup_fields(s), car_name(*model));
@@ -835,6 +850,33 @@ pub fn step_speedometer(up: bool) {
     with(|st| {
         let next = crate::speedo::style().cycle(up);
         crate::speedo::set_style(next);
+        st.dirty = true;
+        st.dirty_at = Some(Instant::now());
+    });
+}
+
+/// Steps the speedometer's horizontal offset, and keeps it in the tunes file.
+pub fn step_speedo_offset_x(up: bool) {
+    with(|st| {
+        crate::speedo::step_offset_x(up);
+        st.dirty = true;
+        st.dirty_at = Some(Instant::now());
+    });
+}
+
+/// Steps the speedometer's vertical offset, and keeps it in the tunes file.
+pub fn step_speedo_offset_y(up: bool) {
+    with(|st| {
+        crate::speedo::step_offset_y(up);
+        st.dirty = true;
+        st.dirty_at = Some(Instant::now());
+    });
+}
+
+/// Steps the speedometer's size, and keeps it in the tunes file.
+pub fn step_speedo_size(up: bool) {
+    with(|st| {
+        crate::speedo::step_size(up);
         st.dirty = true;
         st.dirty_at = Some(Instant::now());
     });

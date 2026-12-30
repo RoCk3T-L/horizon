@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -71,24 +71,28 @@ pub enum Item {
 }
 
 /// What a client shows: items around an anchor point (shares of the output's width and height), their
-/// units times `scale` (1: a 1080-line picture's pixels).
+/// units times `scale` (1: a 1080-line picture's pixels), moved by `offset` (1080-line units, not
+/// scaled by `scale`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer {
     pub anchor: [f32; 2],
     pub scale: f32,
+    pub offset: [f32; 2],
     pub items: Vec<Item>,
 }
 
-/// The places a layer is kept, drawn in this order: the driving HUD under the menu, a question over it.
+/// The places a layer is kept, drawn in this order: the driving HUD under the menu, a question over it,
+/// and the scene-debug readout on top.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
     Hud = 0,
     Menu = 1,
     Prompt = 2,
+    Debug = 3,
 }
 
 /// How many [`Slot`]s there are.
-const SLOTS: usize = 3;
+const SLOTS: usize = 4;
 
 static LAYERS: [Mutex<Option<Layer>>; SLOTS] = [const { Mutex::new(None) }; SLOTS];
 static SHOWN: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
@@ -130,8 +134,12 @@ pub fn measure(face: Face, size: f32, text: &str) -> f32 {
 
 /// The items as the shader takes them, in target pixels.
 fn items(layer: &Layer, size: [u32; 2], out: &mut Vec<[f32; 24]>) {
-    let k = size[1] as f32 / 1080.0 * layer.scale;
-    let (ax, ay) = (layer.anchor[0] * size[0] as f32, layer.anchor[1] * size[1] as f32);
+    let k0 = size[1] as f32 / 1080.0;
+    let k = k0 * layer.scale;
+    let (ax, ay) = (
+        layer.anchor[0] * size[0] as f32 + layer.offset[0] * k0,
+        layer.anchor[1] * size[1] as f32 + layer.offset[1] * k0,
+    );
     for item in &layer.items {
         match item {
             Item::Box { x, y, w, h, slant, top, bottom } => {
@@ -493,6 +501,15 @@ struct Constants {
 /// What the interface's white is worth on an HDR target (SDR reference white in nits).
 const HDR_WHITE_NITS: f32 = 203.0;
 
+/// The output the interface was last drawn on (zero until the first present).
+static OUTPUT: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// The output size of the last presented frame, for layers that place themselves on it.
+pub fn output_size() -> Option<[u32; 2]> {
+    let size = [OUTPUT[0].load(Ordering::Relaxed), OUTPUT[1].load(Ordering::Relaxed)];
+    (size[0] > 0 && size[1] > 0).then_some(size)
+}
+
 /// Records the interface's draw into `list` over the render target `rtv` (of `size` and `format`, in the
 /// render target state). `turn` is the list's own place in the ring (its pair's index). Sets the list's root
 /// signature, pipeline, target, viewport, scissor and topology and puts none of them back.
@@ -504,6 +521,8 @@ pub(crate) fn record(
     format: DXGI_FORMAT,
     turn: usize,
 ) {
+    OUTPUT[0].store(size[0], Ordering::Relaxed);
+    OUTPUT[1].store(size[1], Ordering::Relaxed);
     struct Cache {
         versions: [u64; SLOTS],
         size: [u32; 2],
@@ -526,7 +545,12 @@ pub(crate) fn record(
     });
     let turn = turn % TURNS;
     // The menu does not change between inputs: lay it out again only when it did (or the target did).
-    let versions = [VERSIONS[0].load(Ordering::Acquire), VERSIONS[1].load(Ordering::Acquire), VERSIONS[2].load(Ordering::Acquire)];
+    let versions = [
+        VERSIONS[0].load(Ordering::Acquire),
+        VERSIONS[1].load(Ordering::Acquire),
+        VERSIONS[2].load(Ordering::Acquire),
+        VERSIONS[3].load(Ordering::Acquire),
+    ];
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if cache.versions != versions || cache.size != size {
         cache.all.clear();
