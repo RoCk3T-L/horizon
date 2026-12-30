@@ -317,9 +317,21 @@ pub fn pump() {
         crate::speedo::frame();
         // The game's own bottom-right UI is lifted above the gauge for the frame about to be drawn.
         let moved = crate::ui_reserve::apply_frame();
+        let queued = crate::ui_reserve::take_hold();
         // A native UI that just appeared was moved after the game drew it: leave the gauge out of
         // this one frame instead of drawing it over the unshifted UI.
-        if moved || crate::ui_reserve::take_hold() {
+        if moved || queued {
+            #[cfg(feature = "debug")]
+            tracing::info!(
+                moved,
+                queued,
+                style = ?crate::speedo::style(),
+                speedo_drawn = crate::speedo::is_drawn(),
+                reserve_px = crate::speedo::reserve_top_px(),
+                in_vehicle = crate::bench_route::in_vehicle(),
+                hud_visible = crate::bench_route::hud_visible(),
+                "input: holding the speedometer HUD for this frame"
+            );
             crate::fui::hold_hud();
         }
         // The scene-detection readout sits above everything, even while the gauge is hidden.

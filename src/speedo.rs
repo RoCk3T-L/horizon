@@ -24,7 +24,7 @@ const MAGENTA: [f32; 4] = [1.0, 0.0, 136.0 / 255.0, 1.0];
 const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 const MARGIN: f32 = 28.0;
 /// How long the gauge takes to fade in and out (seconds), keeping its last values while it goes.
-const FADE_SECS: f32 = 0.25;
+const FADE_SECS: f32 = 0.15;
 
 /// Where the speedometer may be moved from its corner, in 1080-line units: horizontal positive to
 /// the right, vertical positive down (negative moves it away from the corner).
@@ -134,7 +134,10 @@ pub fn step_size(up: bool) {
 fn box_bounds(style: Style) -> Option<(f32, f32, f32, f32)> {
     match style {
         Style::Analogue => Some((-(288.0 + MARGIN), -(288.0 + MARGIN), -MARGIN, -MARGIN)),
-        Style::Digital => Some((-(302.0 + MARGIN) - 14.5, -(160.0 + MARGIN), -MARGIN, -MARGIN)),
+        // The Digital panel's tallest glyph (a 140-high speed digit) tops out about 162.5 px
+        // above the screen bottom; the 160 px design box leaves a strip of empty space above it,
+        // so using the box top would lift the native UI 25 px too far.
+        Style::Digital => Some((-(302.0 + MARGIN) - 14.5, -163.0, -MARGIN, -MARGIN)),
         Style::Off => None,
     }
 }
@@ -172,11 +175,20 @@ static STATE: Mutex<State> = Mutex::new(State {
 /// script tick's UI reserve.
 static DRAWN: AtomicBool = AtomicBool::new(false);
 
+/// Whether the gauge was on screen at its last frame (including its fade-out).
+#[cfg(feature = "debug")]
+pub fn is_drawn() -> bool {
+    DRAWN.load(Ordering::Relaxed)
+}
+
 /// The distance from the screen's bottom to the top of the gauge, in 1080-line pixels, while it is
 /// shown; 0 when it is off or hidden. Used to lift the game's own bottom-right UI above it.
 pub fn reserve_top_px() -> f32 {
     let style = style();
-    if style == Style::Off || !DRAWN.load(Ordering::Relaxed) || !crate::bench_route::in_vehicle() {
+    // Follow the game's live visibility, not the overlay's fade-out: keeping the native UI lifted
+    // while a blocking HUD (weapon wheel, phone, map) replaces the driving picture leaves it at a
+    // stale height for the whole fade.
+    if style == Style::Off || !crate::bench_route::hud_visible() || !crate::bench_route::in_vehicle() {
         return 0.0;
     }
     let Some((_, bt, _, bb)) = box_bounds(style) else { return 0.0 };
@@ -800,7 +812,7 @@ mod tests {
         let (al, at, ar, ab) = box_bounds(Style::Analogue).unwrap();
         assert_eq!((al, at, ar, ab), (-316.0, -316.0, -28.0, -28.0));
         let (dl, dt, dr, db) = box_bounds(Style::Digital).unwrap();
-        assert_eq!((dl, dt, dr, db), (-344.5, -188.0, -28.0, -28.0));
+        assert_eq!((dl, dt, dr, db), (-344.5, -163.0, -28.0, -28.0));
         assert!(box_bounds(Style::Off).is_none());
     }
 }

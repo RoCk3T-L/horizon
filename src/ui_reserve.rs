@@ -131,6 +131,8 @@ struct LayoutAnchor {
     last_margin: f32,
     /// The movie root the node's AS3 instance lives under (for the immediate pre-layout write).
     gfx_root: u64,
+    /// Layout pixels per AS3 coordinate unit (the AS3 y is the node's position in movie units).
+    as3_scale: f32,
     /// The y last written through AS3 (NaN once the engine has laid the node out).
     last_as3: f32,
 }
@@ -259,10 +261,10 @@ fn pump() {
     if tick {
         #[cfg(feature = "debug")]
         commands();
-        let moved = apply_reserve(TICK_MS.load(Ordering::Acquire), true);
-        if moved {
-            HOLD_HUD.store(true, Ordering::Release);
-        }
+        // The tick runs ahead of the frame threads: a hold queued from here would skip the HUD on a
+        // later, already aligned frame (the gauge visibly blinks), so only the present's own
+        // synchronous answer may hold the HUD back.
+        apply_reserve(TICK_MS.load(Ordering::Acquire), true);
     }
     #[cfg(feature = "debug")]
     {
@@ -406,9 +408,15 @@ fn apply_reserve(now_ms: i64, discover: bool) -> bool {
             Vec::new(),
         )
     };
+    #[cfg(not(feature = "debug"))]
+    let _ = prompt_root;
     let valid = |r: u64| r != 0 && read_u64_local(r).unwrap_or(0) == base + AS3_ROOT_VTABLE_RVA;
-    let mut moved = want != applied && want != 0;
-    for root in [prompt_root, interact_root] {
+    let shift_changed = want != applied;
+    let mut moved = false;
+    // The prompt strip's movie is lifted through its own bottom-right layout container instead of
+    // root.y: the game only resets root.y when the prompt appears, so a container margin survives
+    // and the prompt renders at the lifted place on its very first frame.
+    for root in [interact_root] {
         if !valid(root) {
             continue;
         }
@@ -416,17 +424,29 @@ fn apply_reserve(now_ms: i64, discover: bool) -> bool {
         let target = -(want as f64);
         if (cur - target).abs() > 0.5 {
             let visible = root_visible(base, mgr, root);
-            if set_num(base, mgr, root, "root.y", target) && visible != Some(false) {
+            #[cfg(feature = "debug")]
+            let alpha = as3_get(base, mgr, root, "root.alpha").map(|o| o.text());
+            let written = set_num(base, mgr, root, "root.y", target);
+            // A genuinely reset root is one the game put back to 0 while the shift itself did not
+            // change. Following a shift change (speedometer setting being adjusted) moves the root
+            // ourselves and must not hold the gauge back on every such frame.
+            let reset_by_game = cur.abs() <= 0.5;
+            let hold = written && reset_by_game && !shift_changed && visible != Some(false);
+            if hold {
                 moved = true;
-                #[cfg(feature = "debug")]
-                tracing::info!(
-                    root = format!("{root:#x}"),
-                    was = cur,
-                    target,
-                    visible = ?visible,
-                    "horizon ui reserve: hold hud while moving newly shown ui"
-                );
             }
+            #[cfg(feature = "debug")]
+            tracing::info!(
+                root = format!("{root:#x}"),
+                was = cur,
+                target,
+                written,
+                hold,
+                reset_by_game,
+                visible = ?visible,
+                alpha = ?alpha,
+                "horizon ui reserve: interaction root y adjusted"
+            );
         }
     }
     let mut anchors = ANCHORS.lock().unwrap_or_else(|e| e.into_inner());
@@ -434,13 +454,16 @@ fn apply_reserve(now_ms: i64, discover: bool) -> bool {
         && (anchors.is_empty() || now_ms.saturating_sub(ANCHORS_AT.load(Ordering::Relaxed)) > 2000)
     {
         ANCHORS_AT.store(now_ms, Ordering::Relaxed);
-        *anchors = discover_anchors(base, mgr, &movies, prompt_root, interact_root, applied);
+        refresh_anchors(base, mgr, &movies, interact_root, &mut anchors);
         #[cfg(feature = "debug")]
         {
             static LAST_LOG: Mutex<String> = Mutex::new(String::new());
             let names = format!(
                 "{:?}",
-                anchors.iter().map(|a| (a.name.clone(), a.base_margin)).collect::<Vec<_>>()
+                anchors
+                    .iter()
+                    .map(|a| (a.name.clone(), a.base_margin, a.as3_scale))
+                    .collect::<Vec<_>>()
             );
             let mut last = LAST_LOG.lock().unwrap_or_else(|e| e.into_inner());
             if *last != names {
@@ -456,6 +479,7 @@ fn apply_reserve(now_ms: i64, discover: bool) -> bool {
                 #[cfg(feature = "debug")]
                 tracing::info!(
                     node = format!("{:#x}", a.node),
+                    scale = a.as3_scale,
                     "horizon ui reserve: hold hud while moving new layout container"
                 );
             }
@@ -475,7 +499,20 @@ fn apply_reserve(now_ms: i64, discover: bool) -> bool {
         // slide-in offset.
         let cur_margin = node_f32(a.node, NODE_MARGINS + 12);
         if (cur_margin - a.last_margin).abs() > 0.01 {
-            a.base_margin = cur_margin.max(0.0);
+            let new_base = cur_margin.max(0.0);
+            #[cfg(feature = "debug")]
+            if (new_base - a.base_margin).abs() > 0.01 {
+                tracing::info!(
+                    node = format!("{:#x}", a.node),
+                    old_base = a.base_margin,
+                    new_base,
+                    cur_margin,
+                    last_margin = a.last_margin,
+                    want,
+                    "horizon ui reserve: anchor base margin adopted"
+                );
+            }
+            a.base_margin = new_base;
         }
         let base_world = py + ph - h - a.base_margin;
         let target = base_world - want as f32;
@@ -492,9 +529,27 @@ fn apply_reserve(now_ms: i64, discover: bool) -> bool {
             a.last_as3 = f32::NAN;
         } else if !((a.last_as3 - target).abs() < 0.01) && valid(a.gfx_root) {
             let path = format!("root.{}.y", a.name);
-            if set_num(base, mgr, a.gfx_root, &path, f64::from(target)) {
+            let as3_target = f64::from(target) / f64::from(a.as3_scale);
+            if set_num(base, mgr, a.gfx_root, &path, as3_target) {
                 a.last_as3 = target;
             }
+        }
+    }
+    #[cfg(feature = "debug")]
+    if want != applied {
+        for a in anchors.iter() {
+            tracing::info!(
+                node = format!("{:#x}", a.node),
+                gfx = format!("{:#x}", a.gfx_root),
+                base = a.base_margin,
+                margin = node_f32(a.node, NODE_MARGINS + 12),
+                world = node_f32(a.node, NODE_WORLD + 28),
+                as3_y = as3_get(base, mgr, a.gfx_root, &format!("root.{}.y", a.name))
+                    .map(|o| o.text())
+                    .unwrap_or_else(|| "none".to_owned()),
+                scale = a.as3_scale,
+                "horizon ui reserve: anchor at shift change"
+            );
         }
     }
     RESERVE_SHIFT.store(want, Ordering::Relaxed);
@@ -569,20 +624,138 @@ fn write_f32(at: u64, v: f32) {
     }
 }
 
+/// Debug: prints the fwui layout trees of the prompt and interaction movies so a bottom-right
+/// child container (one the game does not reset on show) can be found.
+#[cfg(feature = "debug")]
+#[allow(dead_code)]
+fn log_prompt_trees(base: u64, mgr: u64, movies: &[MovieSel], prompt_root: u64, interact_root: u64) {
+    static LAST: Mutex<Vec<(u64, i64)>> = Mutex::new(Vec::new());
+    let now = clock_ms();
+    for (label, root) in [("prompt", prompt_root), ("interact", interact_root)] {
+        let Some(m) = movies.iter().find(|m| m.root == root) else { continue };
+        if root == 0 {
+            continue;
+        }
+        {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = last.iter_mut().find(|e| e.0 == root) {
+                if now.saturating_sub(e.1) < 3000 {
+                    continue;
+                }
+                e.1 = now;
+            } else {
+                last.push((root, now));
+            }
+        }
+        let Some(wrapper) = read_u64_local(m.comp + COMPONENT_UI_VIEW) else { continue };
+        if wrapper == 0 {
+            continue;
+        }
+        let Some(view) = read_u64_local(wrapper + 0x10) else { continue };
+        if view == 0 {
+            continue;
+        }
+        tracing::info!(
+            label,
+            movie = %m.tag,
+            name = %m.name,
+            comp = format!("{:#x}", m.comp),
+            root = format!("{root:#x}"),
+            view = format!("{view:#x}"),
+            view_vt = format!("{:#x}", read_u64_local(view).unwrap_or(0).wrapping_sub(base)),
+            "horizon ui reserve: prompt layout tree begin"
+        );
+        let mut budget = 80usize;
+        dump_layout_children(base, mgr, root, view, label, 0, &mut budget);
+        tracing::info!(label, "horizon ui reserve: prompt layout tree end");
+    }
+}
+
+#[cfg(feature = "debug")]
+#[allow(dead_code)]
+fn dump_layout_children(
+    base: u64,
+    mgr: u64,
+    root: u64,
+    parent_node: u64,
+    label: &str,
+    depth: usize,
+    budget: &mut usize,
+) {
+    if depth > 3 || *budget == 0 {
+        return;
+    }
+    let n = read_u32_local(parent_node + NODE_KIDS).unwrap_or(0).min(16) as usize;
+    let Some(arr) = read_u64_local(parent_node + NODE_KID_ARRAY) else { return };
+    if arr == 0 {
+        return;
+    }
+    for i in 0..n {
+        if *budget == 0 {
+            return;
+        }
+        let Some(node) = read_u64_local(arr + 8 * i as u64) else { continue };
+        if node == 0 {
+            continue;
+        }
+        *budget -= 1;
+        let vt = read_u64_local(node).unwrap_or(0).wrapping_sub(base);
+        let x = node_f32(node, NODE_WORLD + 24);
+        let y = node_f32(node, NODE_WORLD + 28);
+        let w = node_f32(node, NODE_WORLD + 16);
+        let h = node_f32(node, NODE_WORLD + 20);
+        let m0 = node_f32(node, NODE_MARGINS);
+        let m1 = node_f32(node, NODE_MARGINS + 4);
+        let m2 = node_f32(node, NODE_MARGINS + 8);
+        let mb = node_f32(node, NODE_MARGINS + 12);
+        let kids = read_u32_local(node + NODE_KIDS).unwrap_or(0);
+        let hex = format!("{node:016X}");
+        let bottom_right = vt == VT_VIEWBOX_RVA && is_bottom_right(node);
+        let mirror = as3_get(base, mgr, root, &format!("root.{hex}.y"))
+            .map(|o| o.text())
+            .unwrap_or_else(|| "none".to_owned());
+        tracing::info!(
+            label,
+            depth,
+            i,
+            node = format!("{node:#x}"),
+            name = %hex,
+            vt = format!("{vt:#x}"),
+            x,
+            y,
+            w,
+            h,
+            margins = %format!("{m0:.1},{m1:.1},{m2:.1},{mb:.1}"),
+            kids,
+            bottom_right,
+            mirror = %mirror,
+            "horizon ui reserve: prompt layout node"
+        );
+        if kids > 0 {
+            dump_layout_children(base, mgr, root, node, label, depth + 1, budget);
+        }
+    }
+}
+
 /// Finds the bottom-right layout containers: the viewbox children of each movie's fwui layout tree
 /// whose anchor is the bottom-right corner (their bottom edge is the parent's bottom edge, their
 /// right edge the parent's right edge). The movie's fwui view is reached from its draw-list
 /// component; the AS3 instance name of the node is its address in hex, so the movie root the node
 /// is mirrored under is the one that resolves `root.<name>.y`.
-fn discover_anchors(
+fn refresh_anchors(
     base: u64,
     mgr: u64,
     movies: &[MovieSel],
-    prompt_root: u64,
     interact_root: u64,
-    applied: i32,
-) -> Vec<LayoutAnchor> {
-    let mut out = Vec::new();
+    anchors: &mut Vec<LayoutAnchor>,
+) {
+    // A node the game briefly makes unreachable (movie rebuild, layout refresh) is kept: dropping
+    // and re-adding it would lose its true base margin while its margin still carries our shift.
+    anchors.retain(|a| {
+        read_u64_local(a.node).unwrap_or(0) == base + VT_VIEWBOX_RVA
+            && read_u64_local(a.node + NODE_PARENT).unwrap_or(0) != 0
+    });
+    let mut found: Vec<(u64, String, u64, f32)> = Vec::new();
     for (_name, comp) in crate::bench_route::movie_components() {
         let Some(wrapper) = read_u64_local(comp + COMPONENT_UI_VIEW) else { continue };
         if wrapper == 0 {
@@ -616,37 +789,60 @@ fn discover_anchors(
                     continue;
                 }
                 let name = format!("{node:016X}");
-                // The prompt and interaction movies are shifted as a whole through their root, so
-                // their own layout nodes must not be shifted a second time.
+                // The interaction movie is shifted as a whole through its root; the prompt movie's
+                // own bottom-right container is shifted here instead, so it is accepted as a
+                // layout anchor.
                 let mut gfx_root = 0u64;
+                let mut mirror_y = f64::NAN;
                 for m in movies {
-                    if m.root == prompt_root || m.root == interact_root {
+                    if m.root == interact_root {
                         continue;
                     }
-                    if let Some(Out::Num(_)) = as3_get(base, mgr, m.root, &format!("root.{name}.y")) {
+                    if let Some(Out::Num(v)) = as3_get(base, mgr, m.root, &format!("root.{name}.y")) {
                         gfx_root = m.root;
+                        mirror_y = v;
                         break;
                     }
                 }
                 if gfx_root == 0 {
                     continue;
                 }
-                let cur_margin = node_f32(node, NODE_MARGINS + 12);
-                out.push(LayoutAnchor {
-                    node,
-                    name,
-                    // The margin the game ships with: the one in memory may already hold the shift
-                    // this module applied, or the game's own slide-in offset (a negative margin
-                    // while the HUD animates in), which is not a layout base.
-                    base_margin: (cur_margin - applied as f32).max(0.0),
-                    last_margin: cur_margin,
-                    gfx_root,
-                    last_as3: f32::NAN,
-                });
+                let world_y = f64::from(node_f32(node, NODE_WORLD + 28));
+                let ratio = if mirror_y.abs() > 0.1 && world_y.abs() > 1.0 {
+                    (world_y / mirror_y) as f32
+                } else {
+                    0.0
+                };
+                found.push((node, name, gfx_root, ratio));
             }
         }
     }
-    out
+    for (node, name, gfx_root, ratio) in found {
+        if let Some(a) = anchors.iter_mut().find(|a| a.node == node) {
+            a.name = name;
+            a.gfx_root = gfx_root;
+            continue;
+        }
+        let cur_margin = node_f32(node, NODE_MARGINS + 12);
+        // The layout coordinates are 20x the movie's AS3 coordinate space. Only use the live
+        // ratio when it is plausible; during a layout pass the two values can briefly disagree.
+        let fallback = anchors
+            .first()
+            .map(|a| a.as3_scale)
+            .filter(|s| *s > 1.0 && *s < 100.0)
+            .unwrap_or(20.0);
+        let as3_scale = if ratio > 1.0 && ratio < 100.0 { ratio } else { fallback };
+        anchors.push(LayoutAnchor {
+            node,
+            name,
+            // The node was never written by us before, so its current margin is the game's base.
+            base_margin: cur_margin.max(0.0),
+            last_margin: cur_margin,
+            gfx_root,
+            as3_scale,
+            last_as3: f32::NAN,
+        });
+    }
 }
 
 /// Whether the node is anchored to the bottom-right corner of its parent: its bottom edge plus

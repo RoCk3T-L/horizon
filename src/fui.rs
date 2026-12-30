@@ -121,6 +121,8 @@ static HOLD_HUD: AtomicBool = AtomicBool::new(false);
 
 pub fn hold_hud() {
     HOLD_HUD.store(true, Ordering::Release);
+    #[cfg(feature = "debug")]
+    tracing::info!("interface: hold_hud requested");
 }
 
 pub(crate) fn shown() -> bool {
@@ -636,6 +638,8 @@ pub(crate) fn record(
     let hold = HOLD_HUD.swap(false, Ordering::AcqRel);
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if cache.versions != versions || cache.size != size || cache.held != hold {
+        #[cfg(feature = "debug")]
+        let slots_shown: Vec<bool> = SHOWN.iter().map(|s| s.load(Ordering::Acquire)).collect();
         cache.all.clear();
         for (slot, layer) in LAYERS.iter().enumerate() {
             if !SHOWN[slot].load(Ordering::Acquire) || (hold && slot == Slot::Hud as usize) {
@@ -650,6 +654,15 @@ pub(crate) fn record(
         cache.size = size;
         cache.held = hold;
         cache.layout = cache.layout.wrapping_add(1);
+        #[cfg(feature = "debug")]
+        if hold {
+            tracing::info!(
+                slots_shown = ?slots_shown,
+                items = cache.all.len(),
+                versions = ?versions,
+                "interface: HUD layer held out of this frame"
+            );
+        }
     }
     let count = cache.all.len();
     if count == 0 {
