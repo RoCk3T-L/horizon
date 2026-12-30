@@ -9,7 +9,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
-use super::{BASE, Entity, guarded, readable, writable};
+use super::{BASE, Entity, guarded, writable};
 
 const AUDIO_ENTITY: usize = 0x4dd_3120;
 const CATEGORY_TARGET: usize = 0x506_cac0;
@@ -137,8 +137,7 @@ fn base() -> usize {
 }
 
 fn rd<T: Copy>(at: u64) -> Option<T> {
-    // SAFETY: checked readable for its size first.
-    readable(at, std::mem::size_of::<T>()).then(|| unsafe { (at as *const T).read_unaligned() })
+    super::read(at)
 }
 
 unsafe extern "system" fn float_ret(args: *const [usize; 2], _: usize) -> u64 {

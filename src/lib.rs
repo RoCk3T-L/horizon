@@ -22,6 +22,7 @@ mod log;
 mod manual_gearbox;
 mod overlay;
 mod horizon_tune;
+#[cfg(feature = "debug")]
 mod scene_debug;
 mod settings;
 mod speedo;
@@ -65,8 +66,11 @@ static ONCE: Once = Once::new();
 
 fn init() {
     ONCE.call_once(|| {
-        log::init();
-        subscribe();
+        #[cfg(feature = "debug")]
+        {
+            log::init();
+            subscribe();
+        }
         crate::say!("horizon: mod started in process {}", std::process::id());
         // The title's hook: it may be mapped and run at any moment.
         std::thread::spawn(title::hook_when_loaded);
@@ -82,6 +86,7 @@ fn init() {
 
 /// Sends the reused modules' `tracing` events to our log when no other subscriber is in (the layer sets
 /// its own first, when this runs inside it; then they go to the layer's log).
+#[cfg(feature = "debug")]
 fn subscribe() {
     struct Writer;
     impl std::io::Write for Writer {

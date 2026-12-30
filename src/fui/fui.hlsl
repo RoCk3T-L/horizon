@@ -6,7 +6,8 @@
 // An item is 24 floats (96 bytes): rect (x, y, w, h, target pixels), the atlas cell / material tag
 // (x, y, z: 0 box, >0 glyph, -1 analogue gauge, -2 analogue needle, -3 digital rail, -4 ring),
 // the top colour and the bottom colour (straight, 0-1, alpha last), slant (pixels the top stands right
-// of the bottom), one unused, then four material parameters.
+// of the bottom), one unused, then four material parameters (for the gauge materials the third is the
+// item's own opacity, 0-1, so a whole layer can fade out).
 
 ByteAddressBuffer items : register(t0);
 ByteAddressBuffer atlas : register(t1);
@@ -325,15 +326,15 @@ float4 ps(V v) : SV_Target
     float4 col;
     if (cell.z == -1.0)
     {
-        col = analogGauge(p, rect, prm);
+        col = analogGauge(p, rect, prm) * prm.z;
     }
     else if (cell.z == -2.0)
     {
-        col = analogNeedle(p, rect, prm);
+        col = analogNeedle(p, rect, prm) * prm.z;
     }
     else if (cell.z == -3.0)
     {
-        col = digitalGauge(p, rect, prm);
+        col = digitalGauge(p, rect, prm) * prm.z;
     }
     else if (cell.z == -4.0)
     {

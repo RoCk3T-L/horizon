@@ -10,6 +10,12 @@ publish = false
 name = "horizon"
 crate-type = ["cdylib"]
 
+[features]
+default = []
+# Debug tooling (log file, top-right scene readout, perf beats, AS3 probe/command channel).
+# Off in release builds; enable with `--features debug` while diagnosing.
+debug = ["dep:tracing-subscriber"]
+
 [dependencies]
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
@@ -37,7 +43,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Threading",
 ] }
 tracing = "0.1.44"
-tracing-subscriber = "0.3.23"
+tracing-subscriber = { version = "0.3.23", optional = true }
 
 [profile.release]
 opt-level = 3

@@ -19,7 +19,10 @@
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(feature = "debug")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "debug")]
 use std::time::Instant;
 
 use windows::Win32::Foundation::CloseHandle;
@@ -53,20 +56,26 @@ static ORIG_PRESENT1: AtomicUsize = AtomicUsize::new(0);
 static STATE: Mutex<Option<Overlay>> = Mutex::new(None);
 static COMPLAINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// For the log's sake: when the last present came, and the worst gap since the last summary.
+#[cfg(feature = "debug")]
 static CLOCK: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+#[cfg(feature = "debug")]
 static LAST_PRESENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "debug")]
 static WORST_GAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "debug")]
 static SAID_GAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The queue the swap chain was made with: its `CreateSwapChainForHwnd` call hands it over, and it is
 /// the queue `Present` is ordered on (a swap chain does not always answer `GetDevice` with it).
 static QUEUE: Mutex<Option<ID3D12CommandQueue>> = Mutex::new(None);
 
+#[cfg(feature = "debug")]
 fn now_ms() -> u64 {
     CLOCK.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 /// Notes the gap since the last present: a regular one is what a stutter looks like from here, and the
 /// log line says whether the interface was drawn over it.
+#[cfg(feature = "debug")]
 fn probe() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
     let now = now_ms();
@@ -76,7 +85,7 @@ fn probe() {
     }
     let gap = now.saturating_sub(last);
     WORST_GAP.fetch_max(gap, Ordering::Relaxed);
-    if gap >= 250 && now.saturating_sub(SAID_GAP.load(Ordering::Relaxed)) >= 1000 {
+    if gap >= 80 && now.saturating_sub(SAID_GAP.load(Ordering::Relaxed)) >= 1000 {
         SAID_GAP.store(now, Ordering::Relaxed);
         crate::say!("present gap: {gap} ms (interface {})", if crate::fui::shown() { "drawn" } else { "off" });
     }
@@ -105,6 +114,7 @@ pub fn install() -> Result<(), String> {
             if drawing_off() { "off (HORIZON_NO_OVERLAY)" } else { "on" }
         );
     }
+    #[cfg(feature = "debug")]
     std::thread::spawn(beat);
     Ok(())
 }
@@ -194,9 +204,12 @@ unsafe fn hook_swap_chain(swap: *mut c_void) {
 unsafe extern "system" fn present(this: *mut c_void, sync: u32, flags: u32) -> i32 {
     // A panic here would cross the layer's own present call: keep it out of the way of the frame.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(feature = "debug")]
         probe();
+        #[cfg(feature = "debug")]
         let at = Instant::now();
         crate::input::pump();
+        #[cfg(feature = "debug")]
         note_pump(at.elapsed().as_micros() as u64);
         draw(this);
     }));
@@ -209,9 +222,12 @@ unsafe extern "system" fn present(this: *mut c_void, sync: u32, flags: u32) -> i
 
 unsafe extern "system" fn present1(this: *mut c_void, sync: u32, params: *const c_void, dirty: *const c_void) -> i32 {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(feature = "debug")]
         probe();
+        #[cfg(feature = "debug")]
         let at = Instant::now();
         crate::input::pump();
+        #[cfg(feature = "debug")]
         note_pump(at.elapsed().as_micros() as u64);
         draw(this);
     }));
@@ -264,20 +280,29 @@ struct Pair {
 
 /// What the beats are made of: presents, our own work, and how much the game stalled between two of
 /// them. Kept as plain counters so a beat can read them without touching the overlay.
+#[cfg(feature = "debug")]
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "debug")]
 static WORK_US: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "debug")]
 static WORK_COUNT: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "debug")]
 static WORK_WORST: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "debug")]
 static PUMP_US: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "debug")]
 static PUMP_WORST: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "debug")]
 static SKIPS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "debug")]
 fn note_pump(us: u64) {
     PUMP_US.fetch_add(us, Ordering::Relaxed);
     PUMP_WORST.fetch_max(us, Ordering::Relaxed);
 }
 
 /// Says, every five seconds, how the frames went: how many, what ours cost, where they stalled.
+#[cfg(feature = "debug")]
 fn beat() {
     let mut seen = 0u64;
     loop {
@@ -438,6 +463,7 @@ impl Overlay {
     }
 
     fn frame(&mut self) -> Result<(), String> {
+        #[cfg(feature = "debug")]
         let started = Instant::now();
         // SAFETY: a live swap chain; `ManuallyDrop` leaves its count alone.
         let swap =
@@ -461,6 +487,7 @@ impl Overlay {
         let device = self.device.clone();
         let next = self.value + 1;
         let Some((turn, pair)) = self.pair() else {
+            #[cfg(feature = "debug")]
             SKIPS.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         };
@@ -495,10 +522,13 @@ impl Overlay {
         }
         pair.value = Some(next);
         self.value = next;
-        let took = started.elapsed().as_micros() as u64;
-        WORK_US.fetch_add(took, Ordering::Relaxed);
-        WORK_COUNT.fetch_add(1, Ordering::Relaxed);
-        WORK_WORST.fetch_max(took, Ordering::Relaxed);
+        #[cfg(feature = "debug")]
+        {
+            let took = started.elapsed().as_micros() as u64;
+            WORK_US.fetch_add(took, Ordering::Relaxed);
+            WORK_COUNT.fetch_add(1, Ordering::Relaxed);
+            WORK_WORST.fetch_max(took, Ordering::Relaxed);
+        }
         Ok(())
     }
 }

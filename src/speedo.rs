@@ -12,7 +12,7 @@
 //! and plain boxes.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::bench_route::HudTelemetry;
@@ -23,6 +23,8 @@ const MPH_PER_MPS: f32 = 2.236_936;
 const MAGENTA: [f32; 4] = [1.0, 0.0, 136.0 / 255.0, 1.0];
 const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 const MARGIN: f32 = 28.0;
+/// How long the gauge takes to fade in and out (seconds), keeping its last values while it goes.
+const FADE_SECS: f32 = 0.25;
 
 /// Where the speedometer may be moved from its corner, in 1080-line units: horizontal positive to
 /// the right, vertical positive down (negative moves it away from the corner).
@@ -146,6 +148,11 @@ struct State {
     speed: f32,
     rpm: f32,
     prev_needle: Option<f32>,
+    /// The layer as last handed to the interface: kept to fade it out when it goes.
+    layer: Option<Layer>,
+    /// Fade-out progress: 1 fully shown, 0 gone.
+    fade: f32,
+    fade_last: Option<Instant>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -156,13 +163,20 @@ static STATE: Mutex<State> = Mutex::new(State {
     speed: 0.0,
     rpm: 0.0,
     prev_needle: None,
+    layer: None,
+    fade: 1.0,
+    fade_last: None,
 });
+
+/// Whether the gauge is on screen now (including its fade-out); written by [`frame`], read by the
+/// script tick's UI reserve.
+static DRAWN: AtomicBool = AtomicBool::new(false);
 
 /// The distance from the screen's bottom to the top of the gauge, in 1080-line pixels, while it is
 /// shown; 0 when it is off or hidden. Used to lift the game's own bottom-right UI above it.
 pub fn reserve_top_px() -> f32 {
     let style = style();
-    if style == Style::Off || !crate::bench_route::hud_visible() || !crate::bench_route::in_vehicle() {
+    if style == Style::Off || !DRAWN.load(Ordering::Relaxed) || !crate::bench_route::in_vehicle() {
         return 0.0;
     }
     let Some((_, bt, _, bb)) = box_bounds(style) else { return 0.0 };
@@ -175,24 +189,38 @@ pub fn reserve_top_px() -> f32 {
 pub fn frame() {
     let style = style();
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if style == Style::Off
-        || !crate::bench_route::hud_visible()
-        || !crate::bench_route::in_vehicle()
-    {
-        hide(&mut st);
-        return;
-    }
-    let Some(tel) = crate::bench_route::hud_telemetry() else {
-        hide(&mut st);
+    let tel = (style != Style::Off
+        && crate::bench_route::hud_visible()
+        && crate::bench_route::in_vehicle())
+    .then(crate::bench_route::hud_telemetry)
+    .flatten();
+    let Some(tel) = tel else {
+        fade_out(&mut st);
         return;
     };
     let now = Instant::now();
+    // Coming on screen: fade in from nothing, and a return starts clean, with no jump from the
+    // frozen values of a fade-out.
+    if !st.shown {
+        st.fade = 0.0;
+        st.fade_last = Some(now);
+        st.last = None;
+        st.last_build = None;
+    }
     if let Some(at) = st.last_build
         && now.duration_since(at) < Duration::from_millis(33)
     {
         return;
     }
     st.last_build = Some(now);
+    // Advance the fade-in; a fade-out cut short fades back in from where it stood.
+    if st.fade < 1.0 {
+        let step = st.fade_last.map_or(0.0, |at| now.duration_since(at).as_secs_f32().clamp(0.0, 0.1));
+        st.fade = (st.fade + step / FADE_SECS).min(1.0);
+        st.fade_last = Some(now);
+    } else {
+        st.fade_last = None;
+    }
     let dt = st.last.map_or(0.0, |at| now.duration_since(at).as_secs_f32().clamp(0.0, 0.1));
     st.last = Some(now);
     let target_speed = tel.speed_mps.clamp(0.0, 500.0);
@@ -234,11 +262,41 @@ pub fn frame() {
         }
         Style::Off => {}
     }
-    crate::fui::show(
-        Slot::Hud,
-        Layer { anchor: [1.0, 1.0], scale, offset: [dx, dy], items: out_items },
-    );
+    let layer = Layer { anchor: [1.0, 1.0], scale, offset: [dx, dy], items: out_items };
+    st.layer = Some(layer.clone());
+    let mut shown_layer = layer;
+    if st.fade < 1.0 {
+        crate::fui::fade(&mut shown_layer, st.fade);
+    }
+    crate::fui::show(Slot::Hud, shown_layer);
     st.shown = true;
+    DRAWN.store(true, Ordering::Relaxed);
+}
+
+/// Fades the gauge out over [`FADE_SECS`], keeping its last layer (values frozen), then hides it.
+fn fade_out(st: &mut State) {
+    if !st.shown {
+        hide(st);
+        return;
+    }
+    let Some(layer) = st.layer.clone() else {
+        hide(st);
+        return;
+    };
+    let now = Instant::now();
+    let dt = st.fade_last.map_or(0.0, |at| now.duration_since(at).as_secs_f32().clamp(0.0, 0.1));
+    st.fade_last = Some(now);
+    st.fade -= dt / FADE_SECS;
+    if st.fade <= 0.0 {
+        hide(st);
+        return;
+    }
+    let mut faded = layer;
+    crate::fui::fade(&mut faded, st.fade);
+    crate::fui::show(Slot::Hud, faded);
+    // The smoothing starts over when it returns.
+    st.last = None;
+    st.last_build = None;
 }
 
 fn hide(st: &mut State) {
@@ -246,6 +304,10 @@ fn hide(st: &mut State) {
         crate::fui::hide(Slot::Hud);
         st.shown = false;
     }
+    DRAWN.store(false, Ordering::Relaxed);
+    st.layer = None;
+    st.fade = 1.0;
+    st.fade_last = None;
     st.last = None;
     st.last_build = None;
     st.style = Style::Off;
@@ -380,6 +442,7 @@ fn analogue(out: &mut Vec<Item>, tel: &HudTelemetry, speed_mps: f32, rpm: f32, p
         size: 288.0,
         redline: (redline / scale_max_rpm).clamp(0.0, 1.0),
         dash: 1000.0 / scale_max_rpm,
+        opacity: 1.0,
     });
 
     // RPM numbers at radius 126, lit magenta past the redline once the needle passes them.
@@ -433,6 +496,7 @@ fn analogue(out: &mut Vec<Item>, tel: &HudTelemetry, speed_mps: f32, rpm: f32, p
         size: 288.0,
         angle: angle.to_radians(),
         blur,
+        opacity: 1.0,
     });
 
     // The speed digits at the bottom-right of the box, with the unit label above them.
@@ -509,6 +573,7 @@ fn digital(out: &mut Vec<Item>, tel: &HudTelemetry, speed_mps: f32, rpm: f32) {
         h: 24.0,
         current: (rpm / scale_max_rpm).clamp(0.0, 1.0),
         redline: (redline / scale_max_rpm).clamp(0.0, 1.0),
+        opacity: 1.0,
     });
 }
 
@@ -658,19 +723,19 @@ mod tests {
                             colour[0], colour[1], colour[2], colour[3], squeeze, escape(text)
                         ));
                     }
-                    Item::AnalogGauge { x, y, size, redline, dash } => {
+                    Item::AnalogGauge { x, y, size, redline, dash, .. } => {
                         json.push_str(&format!(
                             "{{\"kind\":\"analog_gauge\",\"x\":{},\"y\":{},\"size\":{},\"redline\":{},\"dash\":{}}}",
                             x + 1920.0, y + 1080.0, size, redline, dash
                         ));
                     }
-                    Item::AnalogNeedle { x, y, size, angle, blur } => {
+                    Item::AnalogNeedle { x, y, size, angle, blur, .. } => {
                         json.push_str(&format!(
                             "{{\"kind\":\"analog_needle\",\"x\":{},\"y\":{},\"size\":{},\"angle\":{},\"blur\":{}}}",
                             x + 1920.0, y + 1080.0, size, angle, blur
                         ));
                     }
-                    Item::DigitalGauge { x, y, w, h, current, redline } => {
+                    Item::DigitalGauge { x, y, w, h, current, redline, .. } => {
                         json.push_str(&format!(
                             "{{\"kind\":\"digital_gauge\",\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"current\":{},\"redline\":{}}}",
                             x + 1920.0, y + 1080.0, w, h, current, redline

@@ -1,16 +1,25 @@
 //! A log file of our own (`%LOCALAPPDATA%\horizon\horizon-asi.log`): what the mod did, from a mod that
 //! has no console. Lines are written as they are made (a menu that fails to draw leaves a trace even if
 //! the process dies).
+//!
+//! Debug tooling only: with the `debug` feature off (the release default) nothing is opened or written.
 
+#[cfg(feature = "debug")]
 use std::fmt::Arguments;
+#[cfg(feature = "debug")]
 use std::fs::{File, OpenOptions};
+#[cfg(feature = "debug")]
 use std::io::Write;
+#[cfg(feature = "debug")]
 use std::path::PathBuf;
+#[cfg(feature = "debug")]
 use std::sync::Mutex;
 
+#[cfg(feature = "debug")]
 static FILE: Mutex<Option<File>> = Mutex::new(None);
 
 /// Opens the log beside the game (`<vodka>\horizon-asi.log`), else in `%LOCALAPPDATA%\horizon`.
+#[cfg(feature = "debug")]
 pub fn init() {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -36,15 +45,27 @@ pub fn init() {
 }
 
 /// Writes one line to the log, if it is open.
+#[cfg(feature = "debug")]
 pub fn line(args: Arguments<'_>) {
     let Ok(mut guard) = FILE.lock() else { return };
     let Some(file) = guard.as_mut() else { return };
-    let text = format!("{args}");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs() % 86_400;
+    let text = format!(
+        "[{:02}:{:02}:{:02}.{:03}Z] {args}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60,
+        now.subsec_millis()
+    );
     let _ = writeln!(file, "{text}");
     let _ = file.flush();
 }
 
 /// Writes raw bytes (a formatter's own line) to the log, if it is open.
+#[cfg(feature = "debug")]
 pub fn bytes(data: &[u8]) {
     let Ok(mut guard) = FILE.lock() else { return };
     let Some(file) = guard.as_mut() else { return };
@@ -52,10 +73,22 @@ pub fn bytes(data: &[u8]) {
     let _ = file.flush();
 }
 
-/// `say!("...")`: one line of our own logging.
+/// `say!("...")`: one line of our own logging (debug builds only).
+#[cfg(feature = "debug")]
 #[macro_export]
 macro_rules! say {
     ($($t:tt)*) => {
         $crate::log::line(format_args!($($t)*))
     };
+}
+
+/// Release builds: nothing is evaluated or written.
+#[cfg(not(feature = "debug"))]
+#[macro_export]
+macro_rules! say {
+    ($($t:tt)*) => {{
+        if false {
+            let _ = format_args!($($t)*);
+        }
+    }};
 }

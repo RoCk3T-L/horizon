@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use super::{BASE, Entity, guarded, guarded3, readable};
+use super::{BASE, Entity, guarded, guarded3};
 
 pub use super::engine_sounds::ENGINE_SOUNDS;
 
@@ -55,8 +55,7 @@ fn base() -> usize {
 }
 
 fn rd<T: Copy>(at: u64) -> Option<T> {
-    // SAFETY: checked readable for its size first.
-    readable(at, std::mem::size_of::<T>()).then(|| unsafe { (at as *const T).read_unaligned() })
+    super::read(at)
 }
 
 #[repr(C)]

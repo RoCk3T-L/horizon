@@ -7,7 +7,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
-use super::{BASE, Entity, guarded, guarded3, readable};
+use super::{BASE, Entity, guarded, guarded3};
 
 const GET_ITEMS: usize = 0x381_7190;
 const ADD_ITEM: usize = 0x4ab_e000;
@@ -578,8 +578,7 @@ fn base() -> usize {
 }
 
 fn rd<T: Copy>(at: u64) -> Option<T> {
-    // SAFETY: checked readable for its size first.
-    readable(at, std::mem::size_of::<T>()).then(|| unsafe { (at as *const T).read_unaligned() })
+    super::read(at)
 }
 
 /// The items of category `cat` for the car with entity id `id`.

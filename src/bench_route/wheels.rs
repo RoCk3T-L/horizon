@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use super::{BASE, Entity, guarded, readable};
+use super::{BASE, Entity, guarded};
 
 const SET_CAMBER: usize = 0x5f_1ab0;
 const SET_TRACK: usize = 0x5f_1480;
@@ -61,8 +61,7 @@ fn base() -> usize {
 }
 
 fn rd<T: Copy>(at: u64) -> Option<T> {
-    // SAFETY: checked readable for its size first.
-    readable(at, std::mem::size_of::<T>()).then(|| unsafe { (at as *const T).read_unaligned() })
+    super::read(at)
 }
 
 #[repr(C)]

@@ -6,6 +6,7 @@
 //! it is open the title gets no pad or keyboard input. The tune reaches the game in its script tick
 //! (`crate::bench_route`). `HORIZON_VEH_MENU=0`: off.
 
+#[cfg(feature = "debug")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -19,11 +20,15 @@ const REPEAT_EVERY: Duration = Duration::from_millis(70);
 const VISIBLE: usize = 12;
 
 /// What the menu's look costs to build, for the beat: how many, their total and their worst, in µs.
+#[cfg(feature = "debug")]
 static LOOKS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "debug")]
 static LOOK_US: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "debug")]
 static LOOK_WORST: AtomicU64 = AtomicU64::new(0);
 
 /// Takes what the looks cost since the last take: (count, total µs, worst µs).
+#[cfg(feature = "debug")]
 pub fn take_look_cost() -> (u64, u64, u64) {
     (LOOKS.swap(0, Ordering::Relaxed), LOOK_US.swap(0, Ordering::Relaxed), LOOK_WORST.swap(0, Ordering::Relaxed))
 }
@@ -958,12 +963,16 @@ fn share(v: f32, lo: f32, hi: f32) -> f32 {
 /// The menu's look: a racing game's garage list (`crate::fui`, `crate::fstyle`). Timed: it runs on the
 /// present thread for every key repeat, so its cost is the menu's own smoothness.
 fn show(m: &Menu) {
+    #[cfg(feature = "debug")]
     let at = std::time::Instant::now();
     look(m);
-    let took = at.elapsed().as_micros() as u64;
-    LOOKS.fetch_add(1, Ordering::Relaxed);
-    LOOK_US.fetch_add(took, Ordering::Relaxed);
-    LOOK_WORST.fetch_max(took, Ordering::Relaxed);
+    #[cfg(feature = "debug")]
+    {
+        let took = at.elapsed().as_micros() as u64;
+        LOOKS.fetch_add(1, Ordering::Relaxed);
+        LOOK_US.fetch_add(took, Ordering::Relaxed);
+        LOOK_WORST.fetch_max(took, Ordering::Relaxed);
+    }
 }
 
 fn look(m: &Menu) {

@@ -63,6 +63,7 @@ static GEARBOX_TRAMPOLINE: std::sync::atomic::AtomicUsize = std::sync::atomic::A
 /// The transmission object the update last saw (any vehicle: the owner is checked where it is read).
 static GEARBOX_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The transmission object already logged.
+#[cfg(feature = "debug")]
 static GEARBOX_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// What the menu asks of the player's car: multipliers of the car's own (1: stock), and set values where
@@ -554,8 +555,7 @@ fn base() -> u64 {
 }
 
 fn rd<T: Copy>(at: u64) -> Option<T> {
-    // SAFETY: checked readable (committed, not guarded) for its size first.
-    readable(at, std::mem::size_of::<T>()).then(|| unsafe { (at as *const T).read_unaligned() })
+    super::read(at)
 }
 
 fn wr(at: u64, v: f32) -> bool {
@@ -663,6 +663,20 @@ pub(super) struct Live {
 /// Reads the player's car's live telemetry (the engine's runtime object through its accessor, the
 /// transmission's gear through its own).
 pub(super) fn live(v: Entity) -> Option<Live> {
+    #[cfg(feature = "debug")]
+    let at = std::time::Instant::now();
+    let out = live_impl(v);
+    #[cfg(feature = "debug")]
+    {
+        let total = at.elapsed().as_micros() as u64;
+        if total >= 5_000 {
+            tracing::info!(total_ms = total as f64 / 1000.0, ok = out.is_some(), "horizon handling: slow live read");
+        }
+    }
+    out
+}
+
+fn live_impl(v: Entity) -> Option<Live> {
     let ptr = vehicle_ptr(v)?;
     let id: u32 = rd::<u32>(ptr + 0x9c)?;
     let engine = engine_runtime(id)?;
@@ -801,6 +815,7 @@ fn comps(veh: u64) -> (Comps, Vec<(u64, u64)>) {
 }
 
 /// `n` floats from `at`, for the probe's log lines.
+#[cfg(feature = "debug")]
 fn floats(at: u64, n: usize) -> String {
     let mut s = String::new();
     for i in 0..n {
@@ -920,12 +935,14 @@ pub(super) unsafe fn install_gearbox_hook(base: usize, size: usize) {
 
 /// The probe's log lines (`HORIZON_PROBE=1`): static-analysis evidence, not the mod's own work, and each
 /// pass of it reads the car's whole slot table.
+#[cfg(feature = "debug")]
 fn probing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("HORIZON_PROBE").is_ok_and(|v| !v.is_empty() && v.trim() != "0"))
 }
 
 /// What the transmission object holds, once per car, against the car's own drivetrain component.
+#[cfg(feature = "debug")]
 fn probe_gearbox(veh: u64) {
     if !probing() {
         return;
@@ -1736,6 +1753,7 @@ pub(super) fn tick(v: Entity) {
         car.own.redline = redline_of(car.id);
     }
     publish_tyre_radius(car.id);
+    #[cfg(feature = "debug")]
     probe_gearbox(car.ptr);
     let relearned = learn_gearbox(car);
     // The full menu waits for the own values, and for the gearbox tables when the game exposes them.

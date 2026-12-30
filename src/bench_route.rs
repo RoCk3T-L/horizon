@@ -38,6 +38,7 @@ pub mod carvol;
 pub mod smoke;
 pub mod enginesnd;
 mod engine_sounds;
+mod speedcheck;
 
 /// The PE timestamp of game build 1.0.2.1 (Xbox Series), the only one the
 /// offsets below are for.
@@ -504,19 +505,43 @@ fn readable(at: u64, len: usize) -> bool {
     true
 }
 
-/// A value of the game's memory, if readable.
+#[repr(C)]
+struct CopyArg {
+    dst: *mut u8,
+    len: usize,
+}
+
+unsafe extern "system" fn guarded_copy(src: usize, arg: usize) -> u64 {
+    // SAFETY: `arg` is the live CopyArg of the read_bytes frame below.
+    let arg = unsafe { &*(arg as *const CopyArg) };
+    let mut i = 0;
+    while i < arg.len {
+        // SAFETY: the guard catches a fault on `src`; `dst` is the caller's live buffer of `len`.
+        unsafe { *arg.dst.add(i) = *(src as *const u8).add(i) };
+        i += 1;
+    }
+    0
+}
+
+/// A value of the game's memory, if readable: a guarded copy, so an unmapped address faults into the
+/// guard instead of needing a `VirtualQuery` first (`VirtualQuery` can take milliseconds in this process).
 fn read<T: Copy>(at: u64) -> Option<T> {
-    // SAFETY: committed and readable (checked just before).
-    readable(at, size_of::<T>()).then(|| unsafe { (at as *const T).read_unaligned() })
+    if at < 0x10000 {
+        return None;
+    }
+    let mut out = std::mem::MaybeUninit::<T>::uninit();
+    // SAFETY: `out` is ours, and is only initialized by a successful guarded copy.
+    let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, size_of::<T>()) };
+    read_bytes(at, dst).then(|| unsafe { out.assume_init() })
 }
 
 fn read_bytes(at: u64, out: &mut [u8]) -> bool {
-    if !readable(at, out.len()) {
+    if at < 0x10000 || at.checked_add(out.len() as u64).is_none() {
         return false;
     }
-    // SAFETY: committed and readable (checked just before).
-    unsafe { std::ptr::copy_nonoverlapping(at as *const u8, out.as_mut_ptr(), out.len()) };
-    true
+    let arg = CopyArg { dst: out.as_mut_ptr(), len: out.len() };
+    // SAFETY: the guarded copy either fills `out` or unwinds with a caught fault.
+    unsafe { guarded(guarded_copy as *const () as usize, at as usize, &arg as *const CopyArg as usize).is_ok() }
 }
 
 // ---------------------------------------------------------------------------
@@ -840,13 +865,18 @@ static TELEM_REDLINE: AtomicU32 = AtomicU32::new(0);
 static TELEM_GEAR: AtomicI32 = AtomicI32::new(0);
 static TELEM_AT: AtomicI64 = AtomicI64::new(i64::MIN);
 /// The game's own visibility checks, published from the script tick: whether the last look saw the
-/// gameplay picture (not paused, faded, in a cutscene, loading, in slow motion or on the full map).
+/// gameplay picture (not paused, faded, in a cutscene, loading or on the full map).
 static GAME_VISIBLE: AtomicBool = AtomicBool::new(false);
 static GAME_VIS_AT: AtomicI64 = AtomicI64::new(i64::MIN);
+/// Wall time of the last visibility pass and until when it holds off after a stall: a gap past
+/// [`VIS_STALL_MS`] means the script tick stopped (pause, loading), and the gauge stays hidden for
+/// [`VIS_RESUME_HOLD_MS`] once the tick runs again so the first frame back does not flash it.
+static VIS_LAST_AT: AtomicI64 = AtomicI64::new(i64::MIN);
+static VIS_RESUME_AT: AtomicI64 = AtomicI64::new(0);
+const VIS_STALL_MS: i64 = 230;
+const VIS_RESUME_HOLD_MS: i64 = 65;
 static GAME_TIMER_VAL: AtomicU32 = AtomicU32::new(u32::MAX);
 static GAME_TIMER_AT: AtomicI64 = AtomicI64::new(i64::MIN);
-static GAME_LAST_WALL: AtomicI64 = AtomicI64::new(i64::MIN);
-static GAME_SLOW_SINCE: AtomicI64 = AtomicI64::new(0);
 /// The HUD components currently registered (hash -> component), read-only (see the game's
 /// `Hud_PauseOrShopMenuShown`); logged on visibility changes to identify new overlays.
 const HUD_COMPONENTS_MANAGER: usize = 0x0999_ABD8;
@@ -860,6 +890,7 @@ const HUD_COMPONENT_MAP: u32 = 0x8646_B488;
 const HUD_COMPONENT_PHOTO_MODE: u32 = 0x4400_59D3;
 /// The progress HUD (mission/challenge progress, checkpoints and timer in the bottom-right
 /// corner, as `joaat("progress")`).
+#[cfg(feature = "debug")]
 const HUD_COMPONENT_PROGRESS: u32 = 0x40F5_7733;
 /// Other registered HUD components matched by joaat hash against the game's names.
 const HUD_COMPONENT_ATM: u32 = 0x81B0_0DFB;
@@ -872,6 +903,7 @@ const HUD_COMPONENT_DRONE_OVERLAY: u32 = 0xD38D_0BCA;
 const HUD_COMPONENT_READ_OVERLAY: u32 = 0xC2DA_7498;
 const HUD_COMPONENT_HELP_MENU: u32 = 0xD18A_333E;
 const HUD_COMPONENT_CONTENT_CARD: u32 = 0x2D2E_312F;
+#[cfg(feature = "debug")]
 const HUD_COMPONENT_ARCADE_GAME: u32 = 0x2326_32EB;
 /// The state vtable function of the standard HUD component class (`std_state_vfn` in redline).
 const HUD_COMPONENT_STATE_VFN: usize = 0x04DF_8430;
@@ -879,6 +911,7 @@ const HUD_COMPONENT_STATE_VFN: usize = 0x04DF_8430;
 /// UI lingers a moment past the hold and before the switch's own state takes over.
 static SWITCH_HIDDEN_UNTIL: AtomicI64 = AtomicI64::new(0);
 
+#[cfg(feature = "debug")]
 fn hud_component_hashes(base: u64) -> Vec<u32> {
     let mut out = Vec::new();
     let Some(mgr) = read::<u64>(base + HUD_COMPONENTS_MANAGER as u64) else { return out };
@@ -954,6 +987,7 @@ fn hud_component_shown(base: u64, hash: u32) -> bool {
 
 /// The hashes of the registered HUD components that are shown now (for the log: identifies the
 /// component behind a new overlay by comparing logs).
+#[cfg(feature = "debug")]
 fn hud_components_shown(base: u64) -> Vec<u32> {
     let mut out = Vec::new();
     let Some(mgr) = read::<u64>(base + HUD_COMPONENTS_MANAGER as u64) else { return out };
@@ -1004,7 +1038,7 @@ pub fn hud_telemetry() -> Option<HudTelemetry> {
 pub fn hud_visible() -> bool {
     let now = since_epoch_ms();
     GAME_VISIBLE.load(Ordering::Relaxed)
-        && now.saturating_sub(GAME_VIS_AT.load(Ordering::Relaxed)) < 500
+        && now.saturating_sub(GAME_VIS_AT.load(Ordering::Relaxed)) < 350
 }
 
 /// Movie components whose names belong to the game's HUD layer (the minimap is drawn by `hud`).
@@ -1069,16 +1103,19 @@ fn movie_names_now(base: u64) -> Vec<String> {
     names.dedup();
     *LAST_MOVIES.lock().unwrap_or_else(|e| e.into_inner()) =
         movies.iter().map(|(n, c)| (n.clone(), *c as u64)).collect();
-    let joined = names.join(",");
-    static LAST: Mutex<String> = Mutex::new(String::new());
-    static LAST_AT: AtomicI64 = AtomicI64::new(i64::MIN);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if *last != joined {
-        let now = since_epoch_ms();
-        if now.saturating_sub(LAST_AT.load(Ordering::Relaxed)) >= 1000 {
-            *last = joined.clone();
-            LAST_AT.store(now, Ordering::Relaxed);
-            tracing::info!(movies = %joined, "horizon: game movies on screen");
+    #[cfg(feature = "debug")]
+    {
+        let joined = names.join(",");
+        static LAST: Mutex<String> = Mutex::new(String::new());
+        static LAST_AT: AtomicI64 = AtomicI64::new(i64::MIN);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != joined {
+            let now = since_epoch_ms();
+            if now.saturating_sub(LAST_AT.load(Ordering::Relaxed)) >= 1000 {
+                *last = joined.clone();
+                LAST_AT.store(now, Ordering::Relaxed);
+                tracing::info!(movies = %joined, "horizon: game movies on screen");
+            }
         }
     }
     names
@@ -1099,14 +1136,28 @@ fn vis_bool(index: usize) -> Option<bool> {
 /// Publishes whether the game's driving picture is showing now and the readable labels of every
 /// scene check that fired (shown top-right by `scene_debug`).
 fn publish_visibility(now_ms: i64) -> bool {
+    let last = VIS_LAST_AT.swap(now_ms, Ordering::Relaxed);
+    if last != i64::MIN && now_ms.saturating_sub(last) > VIS_STALL_MS {
+        VIS_RESUME_AT.store(now_ms + VIS_RESUME_HOLD_MS, Ordering::Relaxed);
+    }
+    #[cfg(feature = "debug")]
+    let vis_at = Instant::now();
+    #[cfg(feature = "debug")]
+    let nat_at = Instant::now();
     let base = BASE.load(Ordering::Relaxed) as u64;
     let gameplay = vis_bool(0).unwrap_or(true);
     let faded_out = vis_bool(1).unwrap_or(false);
     let faded_in = vis_bool(2).unwrap_or(true);
     let cutscene = vis_bool(3).unwrap_or(false);
     let spinner = vis_bool(4).unwrap_or(false);
+    #[cfg(feature = "debug")]
+    let nat_us = nat_at.elapsed().as_micros() as u64;
+    #[cfg(feature = "debug")]
+    let pc_at = Instant::now();
     let pause_component = PAUSE_MENU_OK.load(Ordering::Relaxed)
         && call_rva(HUD_PAUSE_OR_SHOP_MENU, 0).is_some_and(|r| r & 0xff != 0);
+    #[cfg(feature = "debug")]
+    let pc_us = pc_at.elapsed().as_micros() as u64;
     let pause_menu = hud_component_shown(base, HUD_COMPONENT_PAUSE_MENU);
     let shop_menu = hud_component_shown(base, HUD_COMPONENT_SHOP_MENU);
     let pause_flags = [PAUSED_BY_PLAYER, PAUSED_BY_MENU]
@@ -1115,41 +1166,22 @@ fn publish_visibility(now_ms: i64) -> bool {
     let paused = pause_component || pause_menu || shop_menu || pause_flags;
     let photo_mode = hud_component_shown(base, HUD_COMPONENT_PHOTO_MODE);
     let quick_select = hud_component_shown(base, HUD_COMPONENT_QUICK_SELECT);
+    #[cfg(feature = "debug")]
     let progress_ui = hud_component_shown(base, HUD_COMPONENT_PROGRESS);
     let switching_now = read::<u8>(base + PLAYER_SWITCH_IN_PROGRESS as u64).is_some_and(|b| b != 0);
     if switching_now {
         SWITCH_HIDDEN_UNTIL.store(now_ms + 400, Ordering::Relaxed);
     }
     let switching = switching_now || now_ms < SWITCH_HIDDEN_UNTIL.load(Ordering::Relaxed);
-    let (alive, slow) = match read::<u32>(base + GAME_TIMER as u64) {
+    let alive = match read::<u32>(base + GAME_TIMER as u64) {
         Some(timer) => {
             let prev_timer = GAME_TIMER_VAL.swap(timer, Ordering::Relaxed);
             if prev_timer != timer {
                 GAME_TIMER_AT.store(now_ms, Ordering::Relaxed);
             }
-            let prev_wall = GAME_LAST_WALL.swap(now_ms, Ordering::Relaxed);
-            if prev_wall != i64::MIN {
-                let wall = now_ms - prev_wall;
-                if (5..=600).contains(&wall) {
-                    let game = timer.wrapping_sub(prev_timer) as i64;
-                    if (game as f64) < (wall as f64) * 0.55 {
-                        if GAME_SLOW_SINCE.load(Ordering::Relaxed) == 0 {
-                            GAME_SLOW_SINCE.store(now_ms, Ordering::Relaxed);
-                        }
-                    } else {
-                        GAME_SLOW_SINCE.store(0, Ordering::Relaxed);
-                    }
-                } else {
-                    GAME_SLOW_SINCE.store(0, Ordering::Relaxed);
-                }
-            }
-            let slow_since = GAME_SLOW_SINCE.load(Ordering::Relaxed);
-            (
-                now_ms.saturating_sub(GAME_TIMER_AT.load(Ordering::Relaxed)) < 350,
-                slow_since != 0 && now_ms.saturating_sub(slow_since) >= 120,
-            )
+            now_ms.saturating_sub(GAME_TIMER_AT.load(Ordering::Relaxed)) < 250
         }
-        None => (true, false),
+        None => true,
     };
     // Every full-screen HUD component the game shows instead of the driving picture: the wheel,
     // the phone, the menus, photo mode, the map, the ATM/laptop/credits and the reading overlays.
@@ -1177,11 +1209,15 @@ fn publish_visibility(now_ms: i64) -> bool {
     // milliseconds while the picture is faded, loading or in a cutscene; only read it when the
     // picture is clean (the earlier 55 ms ticks were exactly this read during a fade/load).
     let clean_picture = gameplay && faded_in && !faded_out && !cutscene && !spinner;
+    #[cfg(feature = "debug")]
+    let draw_at = Instant::now();
     let movies = if clean_picture {
         movie_names_now(base)
     } else {
         Vec::new()
     };
+    #[cfg(feature = "debug")]
+    let draw_us = draw_at.elapsed().as_micros() as u64;
     // Anything but the HUD layer (map, phone, results, ...) covers the driving picture; the map's
     // own component is checked too, in case its movie keeps the HUD layer's name.
     let map_component = hud_component_shown(base, HUD_COMPONENT_MAP);
@@ -1196,84 +1232,100 @@ fn publish_visibility(now_ms: i64) -> bool {
         && !quick_select
         && !blocking_component
         && !switching
-        && !slow
         && alive
-        && !map;
-    static LAST_VISIBLE: AtomicBool = AtomicBool::new(false);
-    if LAST_VISIBLE.swap(visible, Ordering::Relaxed) != visible {
-        let components: Vec<String> =
-            hud_component_hashes(base).iter().map(|h| format!("{h:08x}")).collect();
-        tracing::info!(
-            visible,
-            gameplay,
-            faded_in,
-            faded_out,
-            cutscene,
-            spinner,
-            paused,
-            photo_mode,
-            quick_select,
-            progress_ui,
-            switching,
-            slow,
-            blocking_component,
-            alive,
-            map,
-            map_component,
-            components = %components.join(","),
-            movies = %movies.join(","),
-            "horizon: speedometer visibility"
-        );
-    }
-    let active = hud_components_shown(base);
-    log_active_components(&active, now_ms);
+        && !map
+        && now_ms >= VIS_RESUME_AT.load(Ordering::Relaxed);
+    #[cfg(feature = "debug")]
+    {
+        static LAST_VISIBLE: AtomicBool = AtomicBool::new(false);
+        if LAST_VISIBLE.swap(visible, Ordering::Relaxed) != visible {
+            let components: Vec<String> =
+                hud_component_hashes(base).iter().map(|h| format!("{h:08x}")).collect();
+            tracing::info!(
+                visible,
+                gameplay,
+                faded_in,
+                faded_out,
+                cutscene,
+                spinner,
+                paused,
+                photo_mode,
+                quick_select,
+                progress_ui,
+                switching,
+                blocking_component,
+                alive,
+                map,
+                map_component,
+                components = %components.join(","),
+                movies = %movies.join(","),
+                "horizon: speedometer visibility"
+            );
+        }
+        let active = hud_components_shown(base);
+        log_active_components(&active, now_ms);
 
-    // The readable labels of every check that fired, for the top-right readout.
-    let mut labels: Vec<String> = Vec::new();
-    if !gameplay {
-        labels.push("非游戏镜头".to_owned());
+        // The readable labels of every check that fired, for the top-right readout.
+        let mut labels: Vec<String> = Vec::new();
+        if !gameplay {
+            labels.push("非游戏镜头".to_owned());
+        }
+        if faded_out {
+            labels.push("画面淡出".to_owned());
+        }
+        if !faded_in {
+            labels.push("画面未淡入".to_owned());
+        }
+        if cutscene {
+            labels.push("过场动画".to_owned());
+        }
+        if spinner {
+            labels.push("加载转圈".to_owned());
+        }
+        if pause_component {
+            labels.push("暂停(原生判定)".to_owned());
+        }
+        if pause_flags {
+            labels.push("暂停标记".to_owned());
+        }
+        if switching {
+            labels.push("切换主角".to_owned());
+        }
+        if !alive {
+            labels.push("游戏计时停止".to_owned());
+        }
+        let non_hud: Vec<&str> = movies.iter().filter(|n| !is_hud_movie(n)).map(String::as_str).collect();
+        if !non_hud.is_empty() {
+            labels.push(format!("全屏UI电影: {}", non_hud.join(",")));
+        }
+        for &hash in &active {
+            labels.push(format!("组件: {}", hud_component_label(hash)));
+        }
+        crate::scene_debug::publish_scene(labels);
     }
-    if faded_out {
-        labels.push("画面淡出".to_owned());
+    #[cfg(feature = "debug")]
+    {
+        let total = vis_at.elapsed().as_micros() as u64;
+        let rest = total.saturating_sub(nat_us + pc_us + draw_us);
+        note_vis([nat_us, pc_us, draw_us, rest]);
+        if total >= 10_000 {
+            tracing::info!(
+                total_ms = total as f64 / 1000.0,
+                natives_ms = nat_us as f64 / 1000.0,
+                pause_call_ms = pc_us as f64 / 1000.0,
+                draw_list_ms = draw_us as f64 / 1000.0,
+                rest_ms = rest as f64 / 1000.0,
+                "horizon visibility: slow check"
+            );
+        }
     }
-    if !faded_in {
-        labels.push("画面未淡入".to_owned());
-    }
-    if cutscene {
-        labels.push("过场动画".to_owned());
-    }
-    if spinner {
-        labels.push("加载转圈".to_owned());
-    }
-    if pause_component {
-        labels.push("暂停(原生判定)".to_owned());
-    }
-    if pause_flags {
-        labels.push("暂停标记".to_owned());
-    }
-    if switching {
-        labels.push("切换主角".to_owned());
-    }
-    if slow {
-        labels.push("慢动作(减速菜单)".to_owned());
-    }
-    if !alive {
-        labels.push("游戏计时停止".to_owned());
-    }
-    let non_hud: Vec<&str> = movies.iter().filter(|n| !is_hud_movie(n)).map(String::as_str).collect();
-    if !non_hud.is_empty() {
-        labels.push(format!("全屏UI电影: {}", non_hud.join(",")));
-    }
-    for &hash in &active {
-        labels.push(format!("组件: {}", hud_component_label(hash)));
-    }
-    crate::scene_debug::publish_scene(labels);
     GAME_VISIBLE.store(visible, Ordering::Relaxed);
     GAME_VIS_AT.store(now_ms, Ordering::Relaxed);
     visible
 }
 
 /// The readable name of a registered HUD component hash.
+#[cfg(feature = "debug")]
 fn hud_component_label(hash: u32) -> String {
     match hash {
         HUD_COMPONENT_PAUSE_MENU => "暂停菜单(pause_menu)".to_owned(),
@@ -1299,6 +1351,7 @@ fn hud_component_label(hash: u32) -> String {
 
 /// Logs the set of shown HUD components when it changes (at most once a second), so a new overlay
 /// can be identified by its hash in the log.
+#[cfg(feature = "debug")]
 fn log_active_components(active: &[u32], now_ms: i64) {
     let joined: Vec<String> = active.iter().map(|h| format!("{h:08x}")).collect();
     let joined = joined.join(",");
@@ -1313,11 +1366,16 @@ fn log_active_components(active: &[u32], now_ms: i64) {
 }
 
 /// What the menu's own per-tick work costs while a car is driven: a drive's hitches would show here.
+#[cfg(feature = "debug")]
 static DRIVE_TICKS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "debug")]
 static DRIVE_CARS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "debug")]
 static DRIVE_US: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "debug")]
 static DRIVE_WORST: AtomicU64 = AtomicU64::new(0);
 /// The worst each step of a driving tick took, so a hitch can be put on one of them.
+#[cfg(feature = "debug")]
 static STEP_WORST: [AtomicU64; 6] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -1326,52 +1384,122 @@ static STEP_WORST: [AtomicU64; 6] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
 ];
+#[cfg(feature = "debug")]
 const STEP_NAMES: [&str; 6] = ["tune", "handling", "stance", "wheels", "carvol", "fx"];
 /// The other step of the script tick, outside the car's branch.
+#[cfg(feature = "debug")]
 static PULSE_WORST: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "debug")]
 fn note_steps(us: [u64; 6]) {
     for (at, took) in us.iter().enumerate() {
         STEP_WORST[at].fetch_max(*took, Ordering::Relaxed);
     }
 }
 
+/// The unmeasured phases of a driving tick: speed/speedcheck, live telemetry, visibility check, reserve tick.
+#[cfg(feature = "debug")]
+static EXTRA_WORST: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+/// Inside `publish_visibility`: visibility natives, pause-menu call, draw-list lock/read, everything else.
+#[cfg(feature = "debug")]
+static VIS_WORST: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+#[cfg(feature = "debug")]
+fn note_extra(us: [u64; 4]) {
+    for (at, took) in us.iter().enumerate() {
+        EXTRA_WORST[at].fetch_max(*took, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "debug")]
+fn note_vis(us: [u64; 4]) {
+    for (at, took) in us.iter().enumerate() {
+        VIS_WORST[at].fetch_max(*took, Ordering::Relaxed);
+    }
+}
+
+/// Logs any tick that took at least 15 ms with the phase breakdown.
+#[cfg(feature = "debug")]
+fn log_slow_tick(total_us: u64, steps: [u64; 6], extra: [u64; 4]) {
+    if total_us >= 15_000 {
+        tracing::info!(
+            total_ms = total_us as f64 / 1000.0,
+            speed_ms = extra[0] as f64 / 1000.0,
+            live_ms = extra[1] as f64 / 1000.0,
+            visibility_ms = extra[2] as f64 / 1000.0,
+            reserve_ms = extra[3] as f64 / 1000.0,
+            tune_ms = steps[0] as f64 / 1000.0,
+            handling_ms = steps[1] as f64 / 1000.0,
+            stance_ms = steps[2] as f64 / 1000.0,
+            wheels_ms = steps[3] as f64 / 1000.0,
+            carvol_ms = steps[4] as f64 / 1000.0,
+            fx_ms = steps[5] as f64 / 1000.0,
+            "horizon drive: slow tick"
+        );
+    }
+}
+
 fn idle() {
+    #[cfg(feature = "debug")]
     let at = Instant::now();
     idle_look();
-    let took = at.elapsed().as_micros() as u64;
-    DRIVE_TICKS.fetch_add(1, Ordering::Relaxed);
-    DRIVE_US.fetch_add(took, Ordering::Relaxed);
-    DRIVE_WORST.fetch_max(took, Ordering::Relaxed);
-    static BEAT: std::sync::Once = std::sync::Once::new();
-    BEAT.call_once(|| {
-        std::thread::spawn(|| {
-            loop {
-                std::thread::sleep(Duration::from_secs(5));
-                let ticks = DRIVE_TICKS.swap(0, Ordering::Relaxed);
-                let cars = DRIVE_CARS.swap(0, Ordering::Relaxed);
-                let sum = DRIVE_US.swap(0, Ordering::Relaxed);
-                let worst = DRIVE_WORST.swap(0, Ordering::Relaxed);
-                crate::say!(
-                    "drive: {ticks} ticks, {cars} in a car, our work {:.3} ms mean / {:.2} ms worst",
-                    sum as f64 / ticks.max(1) as f64 / 1000.0,
-                    worst as f64 / 1000.0
-                );
-                let steps: Vec<String> = STEP_NAMES
-                    .iter()
-                    .enumerate()
-                    .map(|(at, name)| {
-                        format!("{name} {:.2}", STEP_WORST[at].swap(0, Ordering::Relaxed) as f64 / 1000.0)
-                    })
-                    .collect();
-                crate::say!(
-                    "drive steps (worst ms): {}, pulse {:.2}",
-                    steps.join(", "),
-                    PULSE_WORST.swap(0, Ordering::Relaxed) as f64 / 1000.0
-                );
-            }
+    #[cfg(feature = "debug")]
+    {
+        let took = at.elapsed().as_micros() as u64;
+        DRIVE_TICKS.fetch_add(1, Ordering::Relaxed);
+        DRIVE_US.fetch_add(took, Ordering::Relaxed);
+        DRIVE_WORST.fetch_max(took, Ordering::Relaxed);
+        static BEAT: std::sync::Once = std::sync::Once::new();
+        BEAT.call_once(|| {
+            std::thread::spawn(|| {
+                loop {
+                    std::thread::sleep(Duration::from_secs(5));
+                    let ticks = DRIVE_TICKS.swap(0, Ordering::Relaxed);
+                    let cars = DRIVE_CARS.swap(0, Ordering::Relaxed);
+                    let sum = DRIVE_US.swap(0, Ordering::Relaxed);
+                    let worst = DRIVE_WORST.swap(0, Ordering::Relaxed);
+                    crate::say!(
+                        "drive: {ticks} ticks, {cars} in a car, our work {:.3} ms mean / {:.2} ms worst",
+                        sum as f64 / ticks.max(1) as f64 / 1000.0,
+                        worst as f64 / 1000.0
+                    );
+                    let steps: Vec<String> = STEP_NAMES
+                        .iter()
+                        .enumerate()
+                        .map(|(at, name)| {
+                            format!("{name} {:.2}", STEP_WORST[at].swap(0, Ordering::Relaxed) as f64 / 1000.0)
+                        })
+                        .collect();
+                    crate::say!(
+                        "drive steps (worst ms): {}, pulse {:.2}",
+                        steps.join(", "),
+                        PULSE_WORST.swap(0, Ordering::Relaxed) as f64 / 1000.0
+                    );
+                    crate::say!(
+                        "drive phases (worst ms): speed {:.2}, live {:.2}, visibility {:.2}, reserve {:.2} | visibility parts: natives {:.2}, pause_call {:.2}, draw_list {:.2}, rest {:.2}",
+                        EXTRA_WORST[0].swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                        EXTRA_WORST[1].swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                        EXTRA_WORST[2].swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                        EXTRA_WORST[3].swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                        VIS_WORST[0].swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                        VIS_WORST[1].swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                        VIS_WORST[2].swap(0, Ordering::Relaxed) as f64 / 1000.0,
+                        VIS_WORST[3].swap(0, Ordering::Relaxed) as f64 / 1000.0
+                    );
+                }
+            });
         });
-    });
+    }
 }
 
 /// When the idle look last ran (fifty times a second at most).
@@ -1402,36 +1530,18 @@ fn settled(v: Entity, now: Instant) -> bool {
     }
 }
 
-/// Readable checks already made in one pass over the game's memory. A pass touches a handful of pages, and
-/// one `VirtualQuery` for every field read is what made a component-table scan take about 100 ms in this
-/// process (2026-12-22). Only the pass's own checks are kept: the pages are looked at again next pass.
-pub(super) struct Pages {
-    checked: Vec<(u64, bool)>,
-}
+/// Readable checks already made in one pass over the game's memory. Kept for call sites that want a
+/// per-pass reader; the reads themselves go through the guarded copy (no `VirtualQuery`).
+pub(super) struct Pages;
 
 impl Pages {
     pub(super) fn new() -> Pages {
-        Pages { checked: Vec::with_capacity(16) }
+        Pages
     }
 
-    fn page(&mut self, page: u64) -> bool {
-        if let Some(&(_, ok)) = self.checked.iter().find(|(at, _)| *at == page) {
-            return ok;
-        }
-        let ok = readable(page, 0x1000);
-        self.checked.push((page, ok));
-        ok
-    }
-
-    /// A value of the game's memory, if the pages it lies in are readable.
+    /// A value of the game's memory, if readable.
     pub(super) fn rd<T: Copy>(&mut self, at: u64) -> Option<T> {
-        let first = at & !0xfff;
-        let last = (at + size_of::<T>() as u64 - 1) & !0xfff;
-        if !self.page(first) || (last != first && !self.page(last)) {
-            return None;
-        }
-        // SAFETY: the pages were just checked committed and readable.
-        Some(unsafe { (at as *const T).read_unaligned() })
+        read(at)
     }
 }
 
@@ -1440,23 +1550,29 @@ fn idle_look() {
     let now = Instant::now();
     {
         let mut last = LOOK_AT.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|t| now.duration_since(t) < Duration::from_millis(50)) {
+        // The speedometer is hidden on foot: look for a vehicle at 10 Hz there and at 20 Hz in a car.
+        let gap = if IN_CAR.load(Ordering::Relaxed) { 50 } else { 100 };
+        if last.is_some_and(|t| now.duration_since(t) < Duration::from_millis(gap)) {
             return;
         }
         *last = Some(now);
     }
+    #[cfg(feature = "debug")]
+    let tick_at = Instant::now();
     let now_ms = since_epoch_ms();
     let Ok(Some(v)) = my_vehicle() else {
         IN_CAR.store(false, Ordering::Relaxed);
         TELEM_AT.store(i64::MIN, Ordering::Relaxed);
-        GAME_LAST_WALL.store(i64::MIN, Ordering::Relaxed);
-        GAME_SLOW_SINCE.store(0, Ordering::Relaxed);
         GAME_TIMER_VAL.store(u32::MAX, Ordering::Relaxed);
         SWITCH_HIDDEN_UNTIL.store(0, Ordering::Relaxed);
+        VIS_LAST_AT.store(i64::MIN, Ordering::Relaxed);
+        VIS_RESUME_AT.store(0, Ordering::Relaxed);
         handling::leave();
+        speedcheck::leave();
         *ENTERED.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // The scene checks read the game's HUD and are only run in a car: on foot they were
         // measured at 60 ms a tick while the game was loading/driving its own UI.
+        #[cfg(feature = "debug")]
         crate::scene_debug::publish_scene(Vec::new());
         crate::ui_reserve::tick(now_ms);
         carvol::tick(None);
@@ -1465,57 +1581,96 @@ fn idle_look() {
     };
     IN_CAR.store(true, Ordering::Relaxed);
     TICK.fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "debug")]
+    let speed_at = Instant::now();
     if let Ok(r) = call(GET_ENTITY_SPEED, &[v.0[0], v.0[1]]) {
+        #[cfg(feature = "debug")]
         DRIVE_CARS.fetch_add(1, Ordering::Relaxed);
-        SPEED.store(i64::from(r[0] as u32), Ordering::Relaxed);
+        let speed = speedcheck::tick(v, f32::from_bits(r[0] as u32), now_ms);
+        SPEED.store(i64::from(speed.to_bits()), Ordering::Relaxed);
         SPEED_AT.store(since_epoch_ms(), Ordering::Relaxed);
     }
+    #[cfg(feature = "debug")]
+    let speed_us = speed_at.elapsed().as_micros() as u64;
     // Per step, for finding which of them eats a frame when a car is driven.
+    #[cfg(feature = "debug")]
     let at = Instant::now();
     apply_tune(v);
+    #[cfg(feature = "debug")]
     let tune = at.elapsed().as_micros() as u64;
     // Just in: the game's own entry work comes first, and the modules' work is spread over the looks after
     // it, one a look. The whole lot in one tick stalled the script thread for about 250 ms and left a 208 ms
     // gap in the presents, every time a car was entered (2026-12-22).
     if !settled(v, now) {
-        note_steps([tune, 0, 0, 0, 0, 0]);
+        #[cfg(feature = "debug")]
+        {
+            let steps = [tune, 0, 0, 0, 0, 0];
+            note_steps(steps);
+            note_extra([speed_us, 0, 0, 0]);
+            log_slow_tick(tick_at.elapsed().as_micros() as u64, steps, [speed_us, 0, 0, 0]);
+        }
         return;
     }
     // The speedometer's snapshot: live engine / gearbox readings, and the scene checks for the
     // top-right readout.
+    #[cfg(feature = "debug")]
+    let live_at = Instant::now();
     if let Some(live) = handling::live(v) {
         TELEM_RPM.store(live.rpm.to_bits(), Ordering::Relaxed);
         TELEM_REDLINE.store(live.redline.to_bits(), Ordering::Relaxed);
         TELEM_GEAR.store(live.gear, Ordering::Relaxed);
         TELEM_AT.store(now_ms, Ordering::Relaxed);
     }
+    #[cfg(feature = "debug")]
+    let live_us = live_at.elapsed().as_micros() as u64;
+    #[cfg(feature = "debug")]
+    let vis_at = Instant::now();
     publish_visibility(now_ms);
+    #[cfg(feature = "debug")]
+    let vis_us = vis_at.elapsed().as_micros() as u64;
+    #[cfg(feature = "debug")]
+    let reserve_at = Instant::now();
     crate::ui_reserve::tick(now_ms);
+    #[cfg(feature = "debug")]
+    let reserve_us = reserve_at.elapsed().as_micros() as u64;
     static STEP: AtomicU64 = AtomicU64::new(0);
     let step = STEP.fetch_add(1, Ordering::Relaxed) % 3;
+    #[cfg(feature = "debug")]
     let at = Instant::now();
     match step {
         0 => handling::tick(v),
         1 => stance::tick(v),
         _ => wheels::tick(v),
     }
+    #[cfg(feature = "debug")]
     let took = at.elapsed().as_micros() as u64;
+    #[cfg(feature = "debug")]
     let at = Instant::now();
     carvol::tick(Some(v));
+    #[cfg(feature = "debug")]
     let carvol = at.elapsed().as_micros() as u64;
+    #[cfg(feature = "debug")]
     let at = Instant::now();
     let ptr = (smoke::level() > 0 || enginesnd::active()).then(|| handling::vehicle_ptr(v)).flatten();
     smoke::tick(Some(v), ptr);
     enginesnd::tick(Some(v), ptr);
+    #[cfg(feature = "debug")]
     let fx = at.elapsed().as_micros() as u64;
-    note_steps([
-        tune,
-        if step == 0 { took } else { 0 },
-        if step == 1 { took } else { 0 },
-        if step == 2 { took } else { 0 },
-        carvol,
-        fx,
-    ]);
+    #[cfg(feature = "debug")]
+    {
+        let steps = [
+            tune,
+            if step == 0 { took } else { 0 },
+            if step == 1 { took } else { 0 },
+            if step == 2 { took } else { 0 },
+            carvol,
+            fx,
+        ];
+        let extra = [speed_us, live_us, vis_us, reserve_us];
+        note_steps(steps);
+        note_extra(extra);
+        log_slow_tick(tick_at.elapsed().as_micros() as u64, steps, extra);
+    }
 }
 
 /// The hook is in for the menu.
@@ -1523,8 +1678,10 @@ static VEH_HOOKED: AtomicBool = AtomicBool::new(false);
 
 /// One step of the menu's work, on a game script thread's PLAYER_PED_ID call: the idle look.
 fn veh_tick() {
+    #[cfg(feature = "debug")]
     let at = Instant::now();
     carvol::pulse();
+    #[cfg(feature = "debug")]
     PULSE_WORST.fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
     idle();
 }
@@ -1532,6 +1689,13 @@ fn veh_tick() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_guarded_read_reads_valid_memory_and_refuses_unmapped() {
+        let value = 0x1122_3344_5566_7788u64;
+        assert_eq!(read::<u64>(&value as *const u64 as u64), Some(value));
+        assert_eq!(read::<u64>(0x0000_7fff_ffff_fff8), None);
+    }
 
     #[test]
     fn vectors_take_two_cells() {

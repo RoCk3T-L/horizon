@@ -61,11 +61,11 @@ pub enum Item {
     /// Text as [`Item::Text`], squeezed horizontally by `squeeze` (the HUD's tall condensed digits).
     TextFit { x: f32, y: f32, size: f32, face: Face, align: Align, colour: [f32; 4], text: String, squeeze: f32 },
     /// The analogue tachometer material (segmented ring, notches, redline arc, radial shade) over a square box.
-    AnalogGauge { x: f32, y: f32, size: f32, redline: f32, dash: f32 },
+    AnalogGauge { x: f32, y: f32, size: f32, redline: f32, dash: f32, opacity: f32 },
     /// The analogue needle material over a square box centred on the dial; `angle` radians clockwise.
-    AnalogNeedle { x: f32, y: f32, size: f32, angle: f32, blur: f32 },
+    AnalogNeedle { x: f32, y: f32, size: f32, angle: f32, blur: f32, opacity: f32 },
     /// The digital RPM rail material over a 302x24 box; `current` and `redline` are 0..1 shares.
-    DigitalGauge { x: f32, y: f32, w: f32, h: f32, current: f32, redline: f32 },
+    DigitalGauge { x: f32, y: f32, w: f32, h: f32, current: f32, redline: f32, opacity: f32 },
     /// An anti-aliased ring with an optional soft glow over a square box; radii are 0..1 of half the box.
     Ring { x: f32, y: f32, size: f32, inner: f32, outer: f32, glow: f32, strength: f32, colour: [f32; 4], glow_colour: [f32; 4] },
 }
@@ -88,6 +88,7 @@ pub enum Slot {
     Hud = 0,
     Menu = 1,
     Prompt = 2,
+    #[cfg(feature = "debug")]
     Debug = 3,
 }
 
@@ -114,8 +115,39 @@ pub fn hide(slot: Slot) {
     VERSIONS[slot as usize].fetch_add(1, Ordering::AcqRel);
 }
 
+/// Leaves the HUD out of the next recorded frame only, keeping its layer: used when the game's own
+/// UI had to be moved for that frame and would otherwise overlap the gauge for this one frame.
+static HOLD_HUD: AtomicBool = AtomicBool::new(false);
+
+pub fn hold_hud() {
+    HOLD_HUD.store(true, Ordering::Release);
+}
+
 pub(crate) fn shown() -> bool {
     SHOWN.iter().any(|s| s.load(Ordering::Acquire))
+}
+
+/// Scales a layer's whole alpha by `a` (1: unchanged): every colour's alpha and the gauge materials'
+/// own opacity. Lets the speedometer fade out as one piece without rebuilding its items.
+pub fn fade(layer: &mut Layer, a: f32) {
+    let a = a.clamp(0.0, 1.0);
+    let dim = |c: &mut [f32; 4]| c[3] *= a;
+    for item in &mut layer.items {
+        match item {
+            Item::Box { top, bottom, .. } => {
+                dim(top);
+                dim(bottom);
+            }
+            Item::Text { colour, .. } | Item::TextFit { colour, .. } => dim(colour),
+            Item::Ring { colour, glow_colour, .. } => {
+                dim(colour);
+                dim(glow_colour);
+            }
+            Item::AnalogGauge { opacity, .. }
+            | Item::AnalogNeedle { opacity, .. }
+            | Item::DigitalGauge { opacity, .. } => *opacity *= a,
+        }
+    }
 }
 
 /// The glyph for `c` in `face`, or `?`'s when the face has none for it.
@@ -209,31 +241,31 @@ fn items(layer: &Layer, size: [u32; 2], out: &mut Vec<[f32; 24]>) {
                     pen += g.advance * sx;
                 }
             }
-            Item::AnalogGauge { x, y, size: s, redline, dash } => {
+            Item::AnalogGauge { x, y, size: s, redline, dash, opacity } => {
                 let mut v = [0f32; 24];
                 v[..4].copy_from_slice(&[ax + x * k, ay + y * k, s * k, s * k]);
                 v[6] = -1.0;
                 v[8..12].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
                 v[12..16].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
-                v[20..24].copy_from_slice(&[*redline, *dash, 0.0, 0.0]);
+                v[20..24].copy_from_slice(&[*redline, *dash, *opacity, 0.0]);
                 out.push(v);
             }
-            Item::AnalogNeedle { x, y, size: s, angle, blur } => {
+            Item::AnalogNeedle { x, y, size: s, angle, blur, opacity } => {
                 let mut v = [0f32; 24];
                 v[..4].copy_from_slice(&[ax + x * k, ay + y * k, s * k, s * k]);
                 v[6] = -2.0;
                 v[8..12].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
                 v[12..16].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
-                v[20..24].copy_from_slice(&[*angle, *blur, 0.0, 0.0]);
+                v[20..24].copy_from_slice(&[*angle, *blur, *opacity, 0.0]);
                 out.push(v);
             }
-            Item::DigitalGauge { x, y, w, h, current, redline } => {
+            Item::DigitalGauge { x, y, w, h, current, redline, opacity } => {
                 let mut v = [0f32; 24];
                 v[..4].copy_from_slice(&[ax + x * k, ay + y * k, w * k, h * k]);
                 v[6] = -3.0;
                 v[8..12].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
                 v[12..16].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
-                v[20..24].copy_from_slice(&[*current, *redline, 0.0, 0.0]);
+                v[20..24].copy_from_slice(&[*current, *redline, *opacity, 0.0]);
                 out.push(v);
             }
             Item::Ring { x, y, size: s, inner, outer, glow, strength, colour, glow_colour } => {
@@ -364,6 +396,53 @@ mod tests {
         let raw = super::unpack_atlas().expect("atlas");
         assert_eq!(raw.len(), super::ATLAS_W as usize * super::ATLAS_H as usize);
         assert!(raw.iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn fading_scales_every_colour_and_the_gauge_opacity() {
+        let mut layer = super::Layer {
+            anchor: [1.0, 1.0],
+            scale: 1.0,
+            offset: [0.0, 0.0],
+            items: vec![
+                super::Item::Box {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1.0,
+                    slant: 0.0,
+                    top: [1.0, 1.0, 1.0, 0.8],
+                    bottom: [1.0, 1.0, 1.0, 0.4],
+                },
+                super::Item::TextFit {
+                    x: 0.0,
+                    y: 0.0,
+                    size: 10.0,
+                    face: super::Face::Hud,
+                    align: super::Align::Left,
+                    colour: [1.0, 1.0, 1.0, 1.0],
+                    text: "7".to_owned(),
+                    squeeze: 1.0,
+                },
+                super::Item::AnalogGauge { x: 0.0, y: 0.0, size: 10.0, redline: 0.5, dash: 0.1, opacity: 1.0 },
+            ],
+        };
+        super::fade(&mut layer, 0.5);
+        match &layer.items[0] {
+            super::Item::Box { top, bottom, .. } => {
+                assert_eq!(top[3], 0.4);
+                assert_eq!(bottom[3], 0.2);
+            }
+            _ => panic!("expected a box"),
+        }
+        match &layer.items[1] {
+            super::Item::TextFit { colour, .. } => assert_eq!(colour[3], 0.5),
+            _ => panic!("expected text"),
+        }
+        match &layer.items[2] {
+            super::Item::AnalogGauge { opacity, .. } => assert_eq!(*opacity, 0.5),
+            _ => panic!("expected a gauge"),
+        }
     }
 }
 
@@ -533,6 +612,8 @@ pub(crate) fn record(
         uploaded: [u64; TURNS],
         /// The ring the turns above belong to (a pass of a device made anew starts a new one).
         ring: usize,
+        /// Whether the last layout left the HUD out (see [`hold_hud`]).
+        held: bool,
         all: Vec<[f32; 24]>,
     }
     static CACHE: Mutex<Cache> = Mutex::new(Cache {
@@ -541,6 +622,7 @@ pub(crate) fn record(
         layout: 0,
         uploaded: [u64::MAX; TURNS],
         ring: 0,
+        held: false,
         all: Vec::new(),
     });
     let turn = turn % TURNS;
@@ -551,11 +633,12 @@ pub(crate) fn record(
         VERSIONS[2].load(Ordering::Acquire),
         VERSIONS[3].load(Ordering::Acquire),
     ];
+    let hold = HOLD_HUD.swap(false, Ordering::AcqRel);
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.versions != versions || cache.size != size {
+    if cache.versions != versions || cache.size != size || cache.held != hold {
         cache.all.clear();
         for (slot, layer) in LAYERS.iter().enumerate() {
-            if !SHOWN[slot].load(Ordering::Acquire) {
+            if !SHOWN[slot].load(Ordering::Acquire) || (hold && slot == Slot::Hud as usize) {
                 continue;
             }
             if let Some(layer) = layer.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -565,6 +648,7 @@ pub(crate) fn record(
         cache.all.truncate(MOST as usize);
         cache.versions = versions;
         cache.size = size;
+        cache.held = hold;
         cache.layout = cache.layout.wrapping_add(1);
     }
     let count = cache.all.len();

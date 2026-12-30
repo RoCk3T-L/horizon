@@ -37,6 +37,7 @@ pub fn toggle_key() -> usize {
 }
 
 /// Whether a virtual key is held now (the hook's last state).
+#[cfg(feature = "debug")]
 pub fn key_down(vk: usize) -> bool {
     KEYS.get(vk).is_some_and(|k| k.load(Ordering::Relaxed))
 }
@@ -124,10 +125,13 @@ static START: OnceLock<Instant> = OnceLock::new();
 static LOOKED: AtomicU64 = AtomicU64::new(0);
 static TUNED: AtomicU64 = AtomicU64::new(0);
 /// What the tunes' look cost, for the beat: its total and its worst, in µs.
+#[cfg(feature = "debug")]
 static TUNE_US: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "debug")]
 static TUNE_WORST: AtomicU64 = AtomicU64::new(0);
 
 /// Takes what the tunes' look cost since the last take: (total µs, worst µs).
+#[cfg(feature = "debug")]
 pub fn take_tune_cost() -> (u64, u64) {
     (TUNE_US.swap(0, Ordering::Relaxed), TUNE_WORST.swap(0, Ordering::Relaxed))
 }
@@ -312,8 +316,14 @@ pub fn pump() {
         // The speedometer HUD follows the game's picture and telemetry every frame.
         crate::speedo::frame();
         // The game's own bottom-right UI is lifted above the gauge for the frame about to be drawn.
-        crate::ui_reserve::apply_frame();
+        let moved = crate::ui_reserve::apply_frame();
+        // A native UI that just appeared was moved after the game drew it: leave the gauge out of
+        // this one frame instead of drawing it over the unshifted UI.
+        if moved || crate::ui_reserve::take_hold() {
+            crate::fui::hold_hud();
+        }
         // The scene-detection readout sits above everything, even while the gauge is hidden.
+        #[cfg(feature = "debug")]
         crate::scene_debug::frame();
         static OPEN: AtomicBool = AtomicBool::new(false);
         let open = crate::vehmenu::is_open();
@@ -329,11 +339,15 @@ pub fn pump() {
         let now = now_ms();
         if now.saturating_sub(TUNED.load(Ordering::Relaxed)) >= 100 {
             TUNED.store(now, Ordering::Relaxed);
+            #[cfg(feature = "debug")]
             let at = Instant::now();
             crate::horizon_tune::tick();
-            let took = at.elapsed().as_micros() as u64;
-            TUNE_US.fetch_add(took, Ordering::Relaxed);
-            TUNE_WORST.fetch_max(took, Ordering::Relaxed);
+            #[cfg(feature = "debug")]
+            {
+                let took = at.elapsed().as_micros() as u64;
+                TUNE_US.fetch_add(took, Ordering::Relaxed);
+                TUNE_WORST.fetch_max(took, Ordering::Relaxed);
+            }
         }
     });
 }

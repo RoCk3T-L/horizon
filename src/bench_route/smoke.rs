@@ -108,8 +108,7 @@ fn base() -> usize {
 }
 
 fn rd<T: Copy>(at: u64) -> Option<T> {
-    // SAFETY: checked readable for its size first.
-    readable(at, std::mem::size_of::<T>()).then(|| unsafe { (at as *const T).read_unaligned() })
+    super::read(at)
 }
 
 unsafe extern "system" fn float_ret(args: *const [usize; 2], _: usize) -> u64 {

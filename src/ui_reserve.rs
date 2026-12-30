@@ -6,13 +6,15 @@
 //! display tree so the bottom-right container can be located and lifted.
 
 use std::ffi::CString;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
+#[cfg(feature = "debug")]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, Once};
+use std::time::Duration;
 
 use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-const IMAGE_SIZE: u64 = 0x0B06_D000;
 const UI_SCENE_MGR_RVA: u64 = 0x0999_ABA0;
 const MGR_LOCK: u64 = 0x1420;
 const LOCK_ENTER_RVA: u64 = 0x0000_4B40;
@@ -25,6 +27,7 @@ const MOVIE_ROOT: u64 = 24;
 const AS3_ROOT_VTABLE_RVA: u64 = 0x0663_E450;
 const VT_SET_VARIABLE: u64 = 392;
 const VT_GET_VARIABLE: u64 = 400;
+#[cfg(feature = "debug")]
 const VT_INVOKE: u64 = 456;
 const GFX_VALUE_RELEASE_RVA: u64 = 0x00EA_EC00;
 
@@ -63,6 +66,7 @@ impl Value {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "debug"), allow(dead_code))]
 enum Out {
     Undefined,
     Null,
@@ -74,6 +78,7 @@ enum Out {
     Other(u32),
 }
 
+#[cfg(feature = "debug")]
 impl Out {
     fn text(&self) -> String {
         match self {
@@ -89,9 +94,13 @@ impl Out {
     }
 }
 
+#[cfg(feature = "debug")]
 static PROBE_KEY_DOWN: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "debug")]
 static DUMPS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "debug")]
 static STATE: Mutex<()> = Mutex::new(());
+#[cfg(feature = "debug")]
 static LAST_CMD: Mutex<Option<String>> = Mutex::new(None);
 
 /// The bottom-right shift currently applied to the game's own UI, in 3840x2160 pixels.
@@ -100,7 +109,13 @@ static RESERVE_PROMPT_ROOT: AtomicU64 = AtomicU64::new(0);
 static RESERVE_INTERACT_ROOT: AtomicU64 = AtomicU64::new(0);
 static RESERVE_ROOTS_AT: AtomicI64 = AtomicI64::new(0);
 /// Test override for the shift in 3840x2160 pixels (0 = follow the speedometer).
+#[cfg(feature = "debug")]
 static RESERVE_FORCE: AtomicI32 = AtomicI32::new(0);
+/// Set when the game's own UI had to be moved on a frame the gauge could overlap it: the HUD is
+/// left out of that frame so a newly appearing UI never shows at the gauge's place.
+static HOLD_HUD: AtomicBool = AtomicBool::new(false);
+/// Every layout container ever lifted, so only newly appearing ones hold the HUD back.
+static SEEN_ANCHORS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 /// A layout node (an fwui viewbox) anchored to the bottom-right corner of the screen. The layout
 /// engine places it at `parentBottom - height - marginBottom` (its `f30[3]`), so lifting the whole
@@ -141,21 +156,131 @@ fn clock_ms() -> i64 {
 }
 
 /// F9: scans the game's HUD movies on demand while the wanted UI is on screen.
+#[cfg(feature = "debug")]
 const PROBE_KEY: usize = 0x78;
+#[cfg(feature = "debug")]
 const CMD_PATH: &str = r"E:\Games\GTA6\GAME\vodka-win64\horizon_cmd.txt";
+#[cfg(feature = "debug")]
 const OUT_PATH: &str = r"E:\Games\GTA6\GAME\vodka-win64\horizon_out.txt";
 
-/// Called from the script tick after the scene checks have run.
-pub fn tick(now_ms: i64) {
-    let down = crate::input::key_down(PROBE_KEY);
-    let was = PROBE_KEY_DOWN.swap(down, Ordering::AcqRel);
-    if down && !was {
+/// Requests from the frame threads. All game-memory, Scaleform and game-lock work runs on the
+/// reserve's own worker: waiting on the game's UI lock from the script tick or the present stalls
+/// whole frames (hundreds of milliseconds while the game rebuilds its HUD on vehicle entry).
+static TICK_PENDING: AtomicBool = AtomicBool::new(false);
+static TICK_MS: AtomicI64 = AtomicI64::new(0);
+static FRAME_PENDING: AtomicBool = AtomicBool::new(false);
+/// Handshake for the present's frame request: the worker records which request finished and whether
+/// that pass moved the game's UI, so the present can hold the HUD back on the same frame.
+static FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
+static FRAME_REQ_SEQ: AtomicU64 = AtomicU64::new(0);
+static FRAME_DONE_SEQ: AtomicU64 = AtomicU64::new(0);
+static FRAME_MOVED_SEQ: AtomicU64 = AtomicU64::new(0);
+static FRAME_WAIT: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+#[cfg(feature = "debug")]
+static PROBE_PENDING: AtomicBool = AtomicBool::new(false);
+static WAKE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// Set until the worker has been spawned; if spawning fails, work runs on the caller's thread.
+static WORKER_ABSENT: AtomicBool = AtomicBool::new(true);
+static WORKER_STARTED: Once = Once::new();
+
+fn wake() {
+    let _guard = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+    WAKE.1.notify_one();
+}
+
+fn pending() -> bool {
+    #[cfg(feature = "debug")]
+    if PROBE_PENDING.load(Ordering::Acquire) {
+        return true;
+    }
+    TICK_PENDING.load(Ordering::Acquire) || FRAME_PENDING.load(Ordering::Acquire)
+}
+
+fn ensure_worker() {
+    WORKER_STARTED.call_once(|| {
+        match std::thread::Builder::new()
+            .name("horizon-ui-reserve".to_owned())
+            .spawn(worker_loop)
+        {
+            Ok(_) => {
+                WORKER_ABSENT.store(false, Ordering::Release);
+                #[cfg(feature = "debug")]
+                tracing::info!("horizon ui reserve: worker running");
+            }
+            Err(_e) => {
+                #[cfg(feature = "debug")]
+                tracing::warn!(error = %_e, "horizon ui reserve: no worker; running on the caller's thread");
+            }
+        }
+    });
+    if WORKER_ABSENT.load(Ordering::Acquire) {
+        pump();
+    }
+}
+
+fn worker_loop() {
+    loop {
+        let mut guard = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !pending() {
+            // The timeout only rechecks in case a wake was missed; requests wake us at once.
+            let (next, _) = WAKE.1.wait_timeout(guard, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+        drop(guard);
+        pump();
+    }
+}
+
+/// Runs whatever the frame threads asked for, off their threads.
+fn pump() {
+    #[cfg(feature = "debug")]
+    let at = std::time::Instant::now();
+    #[cfg(feature = "debug")]
+    if PROBE_PENDING.swap(false, Ordering::AcqRel) {
         let _guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let n = DUMPS.fetch_add(1, Ordering::AcqRel) + 1;
         tracing::info!(dump = n, "horizon ui reserve: as3 probe started");
         probe_movies();
         tracing::info!(dump = n, "horizon ui reserve: as3 probe finished");
     }
+    // The present's request goes first: it is the one that has to answer this frame.
+    let frame = FRAME_PENDING.swap(false, Ordering::AcqRel);
+    if frame {
+        let seq = FRAME_REQ_SEQ.load(Ordering::Acquire);
+        let moved = apply_reserve(clock_ms(), false);
+        if moved {
+            FRAME_MOVED_SEQ.store(seq, Ordering::Release);
+        }
+        FRAME_DONE_SEQ.store(seq, Ordering::Release);
+        let _guard = FRAME_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+        FRAME_WAIT.1.notify_all();
+    }
+    let tick = TICK_PENDING.swap(false, Ordering::AcqRel);
+    if tick {
+        #[cfg(feature = "debug")]
+        commands();
+        let moved = apply_reserve(TICK_MS.load(Ordering::Acquire), true);
+        if moved {
+            HOLD_HUD.store(true, Ordering::Release);
+        }
+    }
+    #[cfg(feature = "debug")]
+    {
+        let total = at.elapsed().as_micros() as u64;
+        if total >= 5_000 {
+            tracing::info!(
+                total_ms = total as f64 / 1000.0,
+                tick,
+                frame,
+                "horizon ui reserve: slow worker pass"
+            );
+        }
+    }
+}
+
+/// The debug command channel, checked at the script tick's cadence on the worker.
+#[cfg(feature = "debug")]
+fn commands() {
     if let Ok(text) = std::fs::read_to_string(CMD_PATH) {
         let changed = {
             let mut last = LAST_CMD.lock().unwrap_or_else(|e| e.into_inner());
@@ -173,24 +298,79 @@ pub fn tick(now_ms: i64) {
             let _ = std::fs::write(OUT_PATH, out);
         }
     }
-    apply_reserve(now_ms, true);
+}
+
+/// Called from the script tick after the scene checks have run: publishes the request only.
+pub fn tick(now_ms: i64) {
+    #[cfg(feature = "debug")]
+    {
+        let down = crate::input::key_down(PROBE_KEY);
+        let was = PROBE_KEY_DOWN.swap(down, Ordering::AcqRel);
+        if down && !was {
+            PROBE_PENDING.store(true, Ordering::Release);
+        }
+    }
+    TICK_MS.store(now_ms, Ordering::Release);
+    TICK_PENDING.store(true, Ordering::Release);
+    wake();
+    ensure_worker();
 }
 
 /// The shift the speedometer wants right now, in 3840x2160 pixels.
 fn wanted_shift() -> i32 {
-    let force = RESERVE_FORCE.load(Ordering::Relaxed);
-    if force != 0 {
-        force
-    } else {
-        (crate::speedo::reserve_top_px() * 2.0).round() as i32
+    #[cfg(feature = "debug")]
+    {
+        let force = RESERVE_FORCE.load(Ordering::Relaxed);
+        if force != 0 {
+            return force;
+        }
     }
+    (crate::speedo::reserve_top_px() * 2.0).round() as i32
 }
 
-/// Called once a frame from the swap chain's present, after the game built its frame: the shift is
-/// written here so the next frame is already drawn with it (the game re-lays its HUD out every
-/// couple of seconds and the script tick only runs at 20 Hz).
-pub fn apply_frame() {
-    apply_reserve(clock_ms(), false);
+/// Called once a frame from the swap chain's present, after the game built its frame: asks the
+/// worker to apply the shift and waits a short moment for its answer, so the HUD can be held back
+/// on the same frame when the game moved its own UI. A long UI-lock hold (the game rebuilding its
+/// HUD) is not waited for: that would stall the present for hundreds of milliseconds.
+pub fn apply_frame() -> bool {
+    if crate::speedo::reserve_top_px() == 0.0 && RESERVE_SHIFT.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    ensure_worker();
+    if WORKER_ABSENT.load(Ordering::Acquire) {
+        return apply_reserve(clock_ms(), false);
+    }
+    let seq = FRAME_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    FRAME_REQ_SEQ.store(seq, Ordering::Release);
+    FRAME_PENDING.store(true, Ordering::Release);
+    wake();
+    let deadline = std::time::Instant::now() + Duration::from_millis(1);
+    let mut guard = FRAME_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+    while FRAME_DONE_SEQ.load(Ordering::Acquire) < seq {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let (next, _) = FRAME_WAIT.1.wait_timeout(guard, deadline - now).unwrap_or_else(|e| e.into_inner());
+        guard = next;
+    }
+    drop(guard);
+    let done = FRAME_DONE_SEQ.load(Ordering::Acquire) >= seq;
+    let moved = done && FRAME_MOVED_SEQ.load(Ordering::Acquire) == seq;
+    #[cfg(feature = "debug")]
+    if moved {
+        tracing::info!(seq, "horizon ui reserve: hold hud this frame");
+    }
+    #[cfg(feature = "debug")]
+    if !done {
+        tracing::info!(seq, "horizon ui reserve: frame pass timed out");
+    }
+    moved
+}
+
+/// Whether the HUD has to be left out of the frame about to be drawn (and clears the flag).
+pub fn take_hold() -> bool {
+    HOLD_HUD.swap(false, Ordering::AcqRel)
 }
 
 /// Moves the game's own bottom-right UI above the speedometer. The button-prompt strip's movie
@@ -198,24 +378,24 @@ pub fn apply_frame() {
 /// is lifted through its bottom margin, so the game's own layout engine computes the shifted
 /// positions and everything inside it (avatar, race panel, notifications, ...) follows; the same
 /// position is also written to AS3 for the frames before that layout runs.
-fn apply_reserve(now_ms: i64, discover: bool) {
+fn apply_reserve(now_ms: i64, discover: bool) -> bool {
     let want = wanted_shift();
     let applied = RESERVE_SHIFT.load(Ordering::Relaxed);
     if want == 0 && applied == 0 {
-        return;
+        return false;
     }
     let base = crate::bench_route::image_base();
     if base == 0 {
-        return;
+        return false;
     }
     let mgr = read_u64_local(base + UI_SCENE_MGR_RVA).unwrap_or(0);
     if mgr == 0 {
-        return;
+        return false;
     }
     let (prompt_root, interact_root, movies) = if discover {
         let (mgr2, movies) = resolve_movies(base);
         if mgr2 == 0 {
-            return;
+            return false;
         }
         let (prompt, interact) = reserve_roots(base, mgr, &movies, now_ms);
         (prompt, interact, movies)
@@ -227,6 +407,7 @@ fn apply_reserve(now_ms: i64, discover: bool) {
         )
     };
     let valid = |r: u64| r != 0 && read_u64_local(r).unwrap_or(0) == base + AS3_ROOT_VTABLE_RVA;
+    let mut moved = want != applied && want != 0;
     for root in [prompt_root, interact_root] {
         if !valid(root) {
             continue;
@@ -234,7 +415,18 @@ fn apply_reserve(now_ms: i64, discover: bool) {
         let cur = f64::from(num_of(as3_get(base, mgr, root, "root.y")));
         let target = -(want as f64);
         if (cur - target).abs() > 0.5 {
-            set_num(base, mgr, root, "root.y", target);
+            let visible = root_visible(base, mgr, root);
+            if set_num(base, mgr, root, "root.y", target) && visible != Some(false) {
+                moved = true;
+                #[cfg(feature = "debug")]
+                tracing::info!(
+                    root = format!("{root:#x}"),
+                    was = cur,
+                    target,
+                    visible = ?visible,
+                    "horizon ui reserve: hold hud while moving newly shown ui"
+                );
+            }
         }
     }
     let mut anchors = ANCHORS.lock().unwrap_or_else(|e| e.into_inner());
@@ -243,15 +435,30 @@ fn apply_reserve(now_ms: i64, discover: bool) {
     {
         ANCHORS_AT.store(now_ms, Ordering::Relaxed);
         *anchors = discover_anchors(base, mgr, &movies, prompt_root, interact_root, applied);
-        static LAST_LOG: Mutex<String> = Mutex::new(String::new());
-        let names = format!(
-            "{:?}",
-            anchors.iter().map(|a| (a.name.clone(), a.base_margin)).collect::<Vec<_>>()
-        );
-        let mut last = LAST_LOG.lock().unwrap_or_else(|e| e.into_inner());
-        if *last != names {
-            *last = names.clone();
-            tracing::info!(count = anchors.len(), nodes = %names, "horizon ui reserve: layout anchors");
+        #[cfg(feature = "debug")]
+        {
+            static LAST_LOG: Mutex<String> = Mutex::new(String::new());
+            let names = format!(
+                "{:?}",
+                anchors.iter().map(|a| (a.name.clone(), a.base_margin)).collect::<Vec<_>>()
+            );
+            let mut last = LAST_LOG.lock().unwrap_or_else(|e| e.into_inner());
+            if *last != names {
+                *last = names.clone();
+                tracing::info!(count = anchors.len(), nodes = %names, "horizon ui reserve: layout anchors");
+            }
+        }
+        let mut seen = SEEN_ANCHORS.lock().unwrap_or_else(|e| e.into_inner());
+        for a in anchors.iter() {
+            if !seen.contains(&a.node) {
+                seen.push(a.node);
+                moved = true;
+                #[cfg(feature = "debug")]
+                tracing::info!(
+                    node = format!("{:#x}", a.node),
+                    "horizon ui reserve: hold hud while moving new layout container"
+                );
+            }
         }
     }
     anchors.retain(|a| read_u64_local(a.node).unwrap_or(0) == base + VT_VIEWBOX_RVA);
@@ -291,6 +498,7 @@ fn apply_reserve(now_ms: i64, discover: bool) {
         }
     }
     RESERVE_SHIFT.store(want, Ordering::Relaxed);
+    #[cfg(feature = "debug")]
     if want != applied {
         tracing::info!(
             want,
@@ -300,6 +508,7 @@ fn apply_reserve(now_ms: i64, discover: bool) {
             "horizon ui reserve: shift"
         );
     }
+    moved
 }
 
 /// The button-prompt strip's movie (the full-screen `generic_movie` with one child) and the
@@ -333,6 +542,18 @@ fn reserve_roots(base: u64, mgr: u64, movies: &[MovieSel], now_ms: i64) -> (u64,
         RESERVE_INTERACT_ROOT.store(interact, Ordering::Relaxed);
     }
     (prompt, interact)
+}
+
+/// Whether a movie root is showing; `None` when the property cannot be read (then assume shown so a
+/// newly appearing UI never keeps the gauge drawn over it).
+fn root_visible(base: u64, mgr: u64, root: u64) -> Option<bool> {
+    match as3_get(base, mgr, root, "root.visible")? {
+        Out::Bool(b) => Some(b),
+        Out::Int(v) => Some(v != 0),
+        Out::UInt(v) => Some(v != 0),
+        Out::Num(v) => Some(v != 0.0),
+        _ => None,
+    }
 }
 
 fn node_f32(node: u64, off: u64) -> f32 {
@@ -455,6 +676,7 @@ fn set_num(base: u64, mgr: u64, root: u64, path: &str, v: f64) -> bool {
     as3_set(base, mgr, root, path, &value)
 }
 
+#[cfg_attr(not(feature = "debug"), allow(dead_code))]
 struct MovieSel {
     index: i32,
     name: String,
@@ -501,6 +723,7 @@ fn resolve_movies(base: u64) -> (u64, Vec<MovieSel>) {
     (mgr, out)
 }
 
+#[cfg(feature = "debug")]
 fn pick<'a>(movies: &'a [MovieSel], sel: &str) -> Option<&'a MovieSel> {
     movies
         .iter()
@@ -513,6 +736,7 @@ fn pick<'a>(movies: &'a [MovieSel], sel: &str) -> Option<&'a MovieSel> {
         .or_else(|| movies.iter().find(|m| m.name == sel))
 }
 
+#[cfg(feature = "debug")]
 fn parse_args(args: &[&str]) -> (Vec<Value>, Vec<CString>) {
     let mut vals = Vec::new();
     let mut keep = Vec::new();
@@ -562,6 +786,7 @@ fn parse_args(args: &[&str]) -> (Vec<Value>, Vec<CString>) {
     (vals, keep)
 }
 
+#[cfg(feature = "debug")]
 fn run_commands(base: u64, text: &str) -> String {
     let mut out = String::new();
     let (mgr, movies) = resolve_movies(base);
@@ -802,6 +1027,7 @@ fn as3_get(base: u64, mgr: u64, root: u64, path: &str) -> Option<Out> {
     Some(take_value(base, &mut out))
 }
 
+#[cfg(feature = "debug")]
 fn as3_call(base: u64, mgr: u64, root: u64, path: &str, args: &[Value], keep: Option<&str>) -> Option<Out> {
     let path = CString::new(path).ok()?;
     let keep = match keep {
@@ -830,6 +1056,7 @@ fn as3_call(base: u64, mgr: u64, root: u64, path: &str, args: &[Value], keep: Op
     Some(take_value(base, &mut out))
 }
 
+#[cfg(feature = "debug")]
 fn int_arg(v: i32) -> Value {
     Value {
         kind: VALUE_INT,
@@ -850,6 +1077,7 @@ fn as3_set(base: u64, mgr: u64, root: u64, path: &str, value: &Value) -> bool {
     ok
 }
 
+#[cfg(feature = "debug")]
 fn as3_invoke_raw(base: u64, mgr: u64, root: u64, path: &str, args: &[Value]) -> Option<Value> {
     let path = CString::new(path).ok()?;
     let table = read_u64_local(root)?;
@@ -864,12 +1092,7 @@ fn as3_invoke_raw(base: u64, mgr: u64, root: u64, path: &str, args: &[Value]) ->
     ok.then_some(out)
 }
 
-fn hex_words(body: &[u8]) -> Vec<String> {
-    body.chunks_exact(8)
-        .map(|c| format!("{:016x}", u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])))
-        .collect()
-}
-
+#[cfg(feature = "debug")]
 fn probe_basics(base: u64, mgr: u64, root: u64, index: i32, count: usize) {
     for p in ["root.name", "root[0]", "root.0", "root.getChildAt(0)", "root.getChildAt(0).name"] {
         let got = as3_get(base, mgr, root, p);
@@ -916,6 +1139,7 @@ fn probe_basics(base: u64, mgr: u64, root: u64, index: i32, count: usize) {
     }
 }
 
+#[cfg(feature = "debug")]
 fn dump_object(_base: u64, index: i32, i: i32, addr: u64, label: &str) {
     let Some(body) = read_local(addr, 0x300) else { return };
     let mut strings = Vec::new();
@@ -957,6 +1181,7 @@ fn num_of(o: Option<Out>) -> f32 {
     }
 }
 
+#[cfg(feature = "debug")]
 fn probe_movies() {
     let base = crate::bench_route::image_base();
     if base == 0 {
@@ -1034,6 +1259,7 @@ fn probe_movies() {
     }
 }
 
+#[cfg(feature = "debug")]
 #[allow(clippy::too_many_arguments)]
 fn walk_as3(
     base: u64,
