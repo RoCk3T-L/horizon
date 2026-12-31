@@ -60,6 +60,9 @@ pub enum Item {
     /// A box (x, y its top left), its top `slant` units right of its bottom, its colour running from `top`
     /// to `bottom`.
     Box { x: f32, y: f32, w: f32, h: f32, slant: f32, top: [f32; 4], bottom: [f32; 4] },
+    /// A line segment of constant width from (x0, y0) to (x1, y1): a rotated rectangle with rounded
+    /// corners (`round` is the corner radius in units; half the width gives round caps and joins).
+    Line { x0: f32, y0: f32, x1: f32, y1: f32, width: f32, colour: [f32; 4], round: f32 },
     /// Text standing on the baseline at y, `size` units to the em, aligned on x.
     Text { x: f32, y: f32, size: f32, face: Face, align: Align, colour: [f32; 4], text: String },
     /// Text as [`Item::Text`], squeezed horizontally by `squeeze` (the HUD's tall condensed digits).
@@ -150,7 +153,7 @@ pub fn fade(layer: &mut Layer, a: f32) {
                 dim(top);
                 dim(bottom);
             }
-            Item::Text { colour, .. } | Item::TextFit { colour, .. } | Item::TextRot { colour, .. } => dim(colour),
+            Item::Text { colour, .. } | Item::TextFit { colour, .. } | Item::TextRot { colour, .. } | Item::Line { colour, .. } => dim(colour),
             Item::Ring { colour, glow_colour, .. } => {
                 dim(colour);
                 dim(glow_colour);
@@ -196,6 +199,22 @@ fn items(layer: &Layer, size: [u32; 2], out: &mut Vec<[f32; 24]>) {
                 v[8..12].copy_from_slice(top);
                 v[12..16].copy_from_slice(bottom);
                 v[16] = slant * k;
+                out.push(v);
+            }
+            Item::Line { x0, y0, x1, y1, width, colour, round } => {
+                let (p0x, p0y) = (ax + x0 * k, ay + y0 * k);
+                let (p1x, p1y) = (ax + x1 * k, ay + y1 * k);
+                let hw = (width * k * 0.5).max(0.0);
+                let (x_min, x_max) = (p0x.min(p1x) - hw, p0x.max(p1x) + hw);
+                let (y_min, y_max) = (p0y.min(p1y) - hw, p0y.max(p1y) + hw);
+                let mut v = [0f32; 24];
+                v[..4].copy_from_slice(&[x_min, y_min, x_max - x_min, y_max - y_min]);
+                v[6] = -6.0;
+                v[8..12].copy_from_slice(colour);
+                v[12..16].copy_from_slice(colour);
+                v[16] = hw;
+                v[18] = round * k;
+                v[20..24].copy_from_slice(&[p0x, p0y, p1x, p1y]);
                 out.push(v);
             }
             Item::Text { x, y, size: em, face, align, colour, text } => {

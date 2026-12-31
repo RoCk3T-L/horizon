@@ -23,6 +23,12 @@ pub fn solid(x: f32, y: f32, w: f32, h: f32, slant: f32, c: [f32; 4]) -> Item {
     Item::Box { x, y, w, h, slant, top: c, bottom: c }
 }
 
+/// A line of constant width from (x0, y0) to (x1, y1); `round` rounds its corners (half the width
+/// gives round caps).
+pub fn line(x0: f32, y0: f32, x1: f32, y1: f32, width: f32, round: f32, c: [f32; 4]) -> Item {
+    Item::Line { x0, y0, x1, y1, width, colour: c, round }
+}
+
 /// A box whose colour runs from `top` to `bottom`.
 pub fn shaded(x: f32, y: f32, w: f32, h: f32, slant: f32, top: [f32; 4], bottom: [f32; 4]) -> Item {
     Item::Box { x, y, w, h, slant, top, bottom }

@@ -202,20 +202,6 @@ unsafe extern "system" fn abs_hook(wheel: u64, a: f32, b: f32, c: f32, d: f32, e
     };
     orig(wheel, a, b, c, d, e);
 
-    // Traction control: scale the drive force of the player's slipping driven wheels. The wheel
-    // update has just computed it into the physics wheel (the drive force it applies after this
-    // call); `assists` publishes the wheels and the share left from its fast tick.
-    let leave = super::assists::tcr_factor();
-    if leave < 0.999
-        && super::assists::is_tcr_wheel(wheel)
-        && let Some(drive) = rd::<f32>(wheel + P_DRIVE)
-        && drive.is_finite()
-        && drive > 0.0
-    {
-        // SAFETY: the wheel object was just read at this address (its own float).
-        unsafe { ((wheel + P_DRIVE) as *mut f32).write_unaligned(drive * leave) };
-    }
-
     HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
     let Some(slot) = slot_for(wheel) else { return };
     let state = rd::<i32>(wheel + P_ABS_STATE)

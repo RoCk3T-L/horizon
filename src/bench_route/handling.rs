@@ -41,7 +41,9 @@ const VT_DOWNFORCE: usize = 0x655_94a0;
 const VT_WHEELS: usize = 0x655_94c0;
 const VT_SUSPENSION: usize = 0x655_94e0;
 const VT_DRIVETRAIN: usize = 0x655_9520;
-const VT_DAMAGE: usize = 0x655_9640;
+/// EngineHandlingData (read only, for the power chart): the torque curve object is at +0x10 and peak
+/// torque at +0x20.
+const VT_ENGINE: usize = 0x655_9500;
 /// The gearbox update (build 1.0.2.1): its first argument is the transmission's runtime object. Nothing on
 /// the vehicle side points at that object, so it is learned here, once.
 const GEARBOX_UPDATE: usize = 0x519_9c60;
@@ -120,8 +122,6 @@ pub struct Handling {
     pub low_speed_traction_loss: Option<f32>,
     /// Share of ABS braking at the front (0 to 1).
     pub abs_bias: Option<f32>,
-    /// Wheel mass, kg (wheels +0x188).
-    pub wheel_mass: Option<f32>,
     /// Suspension upper travel limits, cm, an axle each (0: the front axle).
     pub travel_up_front: Option<f32>,
     pub travel_up_rear: Option<f32>,
@@ -136,8 +136,6 @@ pub struct Handling {
     /// Upshift and downshift delay, ms.
     pub shift_up_delay: Option<f32>,
     pub shift_down_delay: Option<f32>,
-    /// Damage multipliers: collision, deformation, engine, weapon.
-    pub damage: [Option<f32>; 4],
 }
 
 /// RPM in a radian a second (the gearbox tables are angular speeds).
@@ -189,7 +187,6 @@ pub const STOCK: Handling = Handling {
     traction_bias: None,
     low_speed_traction_loss: None,
     abs_bias: None,
-    wheel_mass: None,
     travel_up_front: None,
     travel_up_rear: None,
     travel_down_front: None,
@@ -199,7 +196,6 @@ pub const STOCK: Handling = Handling {
     inertia: [None; 3],
     shift_up_delay: None,
     shift_down_delay: None,
-    damage: [None; 4],
 };
 
 /// The car's own values, for the menu to show.
@@ -215,6 +211,11 @@ pub struct Stock {
     pub ratios: [f32; 8],
     /// The engine's redline, RPM (0: not known yet).
     pub redline: f32,
+    /// The engine's peak torque, N·m (0: not known yet).
+    pub peak_torque: f32,
+    /// The engine's torque curve as (rpm, share of peak), up to 32 points.
+    pub torque_curve: [(f32, f32); 32],
+    pub torque_curve_len: u8,
     /// The car's own up-shift point, RPM (its handling data's up-shift share times the redline; 0: not known).
     pub shift_point: f32,
     /// The front axle's drive setup (coupling, preload, lock, axle drive), as the car carries it.
@@ -228,17 +229,11 @@ pub struct Stock {
     /// The car's own front / rear tyre widths, metres (the wheels' +0x1298).
     pub tyre_width_front: f32,
     pub tyre_width_rear: f32,
-    /// The car's own front tyre radius, kept as read for display (the current one is `tyre_radius`).
-    pub tyre_radius_stock: f32,
-    /// The car's own front rim radius, metres (the front wheel's +0x1294).
-    pub rim_radius: f32,
     /// The car's own front share of traction and ABS.
     pub traction_bias: f32,
     pub abs_bias: f32,
     /// The car's own low-speed traction loss multiplier.
     pub low_speed_traction_loss: f32,
-    /// The car's own wheel mass, kg.
-    pub wheel_mass_kg: f32,
     /// The car's own suspension upper / lower travel limits, cm, front then rear.
     pub travel_up_cm: [f32; 2],
     pub travel_down_cm: [f32; 2],
@@ -250,8 +245,6 @@ pub struct Stock {
     /// The car's own upshift / downshift delay, ms.
     pub shift_up_ms: f32,
     pub shift_down_ms: f32,
-    /// The car's own damage multipliers: collision, deformation, engine, weapon.
-    pub damage: [f32; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -261,7 +254,8 @@ struct Comps {
     suspension: Option<u64>,
     downforce: Option<u64>,
     drivetrain: Option<u64>,
-    damage: Option<u64>,
+    /// EngineHandlingData: read only, never cloned or edited.
+    engine: Option<u64>,
 }
 
 impl Comps {
@@ -271,7 +265,7 @@ impl Comps {
             && self.suspension == other.suspension
             && self.downforce == other.downforce
             && self.drivetrain == other.drivetrain
-            && self.damage == other.damage
+            && self.engine == other.engine
     }
 }
 
@@ -296,6 +290,9 @@ struct Own {
     axles: Vec<[f32; 7]>,
     /// The engine's redline, RPM (0 when the engine was not readable).
     redline: f32,
+    /// The engine's peak torque, N·m (+0x20) and its torque curve as (rpm, share of peak).
+    peak_torque: f32,
+    torque_curve: Vec<(f32, f32)>,
     /// The handling data's own up-shift share (+0x5c).
     shift_point: f32,
     /// The downforce component's two coefficients, the front axle first, and its last fields (probe only).
@@ -311,19 +308,16 @@ struct Own {
     tyre_width_rear: f32,
     /// The car's own front rim radius, metres (front wheel +0x1294).
     rim_radius: f32,
-    /// Wheels: traction bias (+0x100), low-speed traction loss (+0x108), ABS bias (+0xdc), wheel mass (+0x188).
+    /// Wheels: traction bias (+0x100), low-speed traction loss (+0x108), ABS bias (+0xdc).
     traction_bias: f32,
     low_speed_traction_loss: f32,
     abs_bias: f32,
-    wheel_mass: f32,
     /// Chassis: centre of mass longitudinal offset and height (+0x24, +0x28), inertia multipliers (+0x30..+0x38).
     com: [f32; 2],
     inertia: [f32; 3],
     /// Drivetrain: upshift / downshift delay in seconds (+0x84, +0x88).
     shift_up_delay: f32,
     shift_down_delay: f32,
-    /// Damage multipliers in menu order: collision, deformation, engine, weapon.
-    damage: [f32; 4],
     /// The car's transmission object, once the hook has seen it, with its tables as they were.
     gearbox: u64,
     gears: u32,
@@ -453,7 +447,7 @@ impl Car {
             ptr: 0,
             id: 0,
             own: Own::default(),
-            comps: Comps { chassis: None, wheels: None, suspension: None, downforce: None, drivetrain: None, damage: None },
+            comps: Comps { chassis: None, wheels: None, suspension: None, downforce: None, drivetrain: None, engine: None },
             slots: Vec::new(),
             watch: Vec::new(),
             owned: Vec::new(),
@@ -788,7 +782,7 @@ fn slots(veh: u64) -> Vec<(u64, u64)> {
 fn kind(comp: u64) -> Option<usize> {
     let vt: u64 = rd(comp)?;
     let rva = vt.checked_sub(base())? as usize;
-    [VT_CHASSIS, VT_WHEELS, VT_SUSPENSION, VT_DOWNFORCE, VT_DRIVETRAIN, VT_DAMAGE].iter().position(|&k| k == rva)
+    [VT_CHASSIS, VT_WHEELS, VT_SUSPENSION, VT_DOWNFORCE, VT_DRIVETRAIN].iter().position(|&k| k == rva)
 }
 
 /// The slots of the components the tune is written into, with the component each holds: the ones to look at
@@ -799,19 +793,61 @@ fn watch(slots: &[(u64, u64)]) -> Vec<(u64, u64)> {
 
 fn comps(veh: u64) -> (Comps, Vec<(u64, u64)>) {
     let slots = slots(veh);
-    let mut c = Comps { chassis: None, wheels: None, suspension: None, downforce: None, drivetrain: None, damage: None };
+    let mut c = Comps { chassis: None, wheels: None, suspension: None, downforce: None, drivetrain: None, engine: None };
     for &(_, comp) in &slots {
+        if rd::<u64>(comp).and_then(|vt| vt.checked_sub(base())) == Some(VT_ENGINE as u64) {
+            c.engine = Some(comp);
+            continue;
+        }
         match kind(comp) {
             Some(0) => c.chassis = Some(comp),
             Some(1) => c.wheels = Some(comp),
             Some(2) => c.suspension = Some(comp),
             Some(3) => c.downforce = Some(comp),
             Some(4) => c.drivetrain = Some(comp),
-            Some(5) => c.damage = Some(comp),
             _ => {}
         }
     }
     (c, slots)
+}
+
+/// The engine's peak torque (N·m, +0x20) and torque curve from its EngineHandlingData component: the
+/// curve object at +0x10 holds an array (+0x20) of u16 count (+0x28) entries, 0x14 bytes each: rpm at
+/// +0x0, share of peak torque at +0x4. Empty when the data does not look right.
+fn read_engine(pg: &mut Pages, eng: u64) -> (f32, Vec<(f32, f32)>) {
+    let peak = pg
+        .rd::<f32>(eng + 0x20)
+        .filter(|v| v.is_finite() && *v > 0.0 && *v < 100_000.0)
+        .unwrap_or(0.0);
+    let mut curve = Vec::new();
+    if peak > 0.0
+        && let Some(cv) = pg.rd::<u64>(eng + 0x10).filter(|&p| p > 0x10000)
+        && let Some(arr) = pg.rd::<u64>(cv + 0x20).filter(|&p| p > 0x10000)
+        && let Some(n) = pg.rd::<u16>(cv + 0x28).filter(|&n| (2..=64).contains(&n))
+    {
+        for i in 0..u64::from(n) {
+            let at = arr + i * 0x14;
+            let (Some(rpm), Some(share)) = (pg.rd::<f32>(at), pg.rd::<f32>(at + 4)) else {
+                curve.clear();
+                break;
+            };
+            let ordered = curve.last().is_none_or(|&(last, _)| rpm > last);
+            if !rpm.is_finite()
+                || !share.is_finite()
+                || !(0.0..=30_000.0).contains(&rpm)
+                || !(0.0..=20.0).contains(&share)
+                || !ordered
+            {
+                curve.clear();
+                break;
+            }
+            curve.push((rpm, share));
+        }
+    }
+    if curve.len() < 2 {
+        curve.clear();
+    }
+    (peak, curve)
 }
 
 /// `n` floats from `at`, for the probe's log lines.
@@ -1182,17 +1218,7 @@ fn read_own(c: &Comps, id: u32) -> Option<Own> {
         .filter(|v| v.is_finite() && *v > 0.05 && *v < 3.0)
         .unwrap_or(0.0);
     let redline = redline_of(id);
-    let damage = c
-        .damage
-        .map(|d| {
-            [
-                pg.rd::<f32>(d + 0x08).unwrap_or(0.0), // collision
-                pg.rd::<f32>(d + 0x10).unwrap_or(0.0), // deformation
-                pg.rd::<f32>(d + 0x14).unwrap_or(0.0), // engine
-                pg.rd::<f32>(d + 0x0c).unwrap_or(0.0), // weapon
-            ]
-        })
-        .unwrap_or([0.0; 4]);
+    let (peak_torque, torque_curve) = c.engine.map_or((0.0, Vec::new()), |e| read_engine(&mut pg, e));
     let mut own = Own {
         mass,
         steer: pg.rd(w + 0x08)?,
@@ -1219,14 +1245,14 @@ fn read_own(c: &Comps, id: u32) -> Option<Own> {
         traction_bias: pg.rd(w + 0x100).unwrap_or(0.0),
         low_speed_traction_loss: pg.rd(w + 0x108).unwrap_or(0.0),
         abs_bias: pg.rd(w + 0xdc).unwrap_or(0.0),
-        wheel_mass: pg.rd(w + 0x188).unwrap_or(0.0),
         com,
         inertia,
         shift_up_delay,
         shift_down_delay,
         redline,
+        peak_torque,
+        torque_curve,
         shift_point,
-        damage,
         ..Own::default()
     };
     // The gear ratios are in the drivetrain component too: read them now, before the car is driven.
@@ -1280,8 +1306,7 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>, force: bool)
         || h.grip_rear != was.grip_rear
         || h.traction_bias != was.traction_bias
         || h.low_speed_traction_loss != was.low_speed_traction_loss
-        || h.abs_bias != was.abs_bias
-        || h.wheel_mass != was.wheel_mass;
+        || h.abs_bias != was.abs_bias;
     let suspension = force
         || h.bump_front != was.bump_front
         || h.bump_rear != was.bump_rear
@@ -1300,7 +1325,6 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>, force: bool)
         || h.shift_up_delay != was.shift_up_delay
         || h.shift_down_delay != was.shift_down_delay
         || h.shift_point != was.shift_point;
-    let damage = force || h.damage != was.damage;
     if let Some(ch) = c.chassis
         && chassis
     {
@@ -1360,8 +1384,7 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>, force: bool)
         wr(w + 0xb4, own.brake * h.brake);
         wr(w + 0xb8, h.brake_bias.unwrap_or(own.brake_bias).clamp(0.0, 1.0));
         wr(w + 0xcc, own.handbrake * h.handbrake);
-        // Front traction share (+0x100), low-speed traction loss (+0x108), ABS front share (+0xdc), wheel
-        // mass (+0x188).
+        // Front traction share (+0x100), low-speed traction loss (+0x108), ABS front share (+0xdc).
         if force || own.traction_bias > 0.0 || h.traction_bias.is_some() {
             wr(w + 0x100, h.traction_bias.unwrap_or(own.traction_bias).clamp(0.0, 1.0));
         }
@@ -1370,9 +1393,6 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>, force: bool)
         }
         if force || own.abs_bias > 0.0 || h.abs_bias.is_some() {
             wr(w + 0xdc, h.abs_bias.unwrap_or(own.abs_bias).clamp(0.0, 1.0));
-        }
-        if force || own.wheel_mass > 0.0 || h.wheel_mass.is_some() {
-            wr(w + 0x188, h.wheel_mass.unwrap_or(own.wheel_mass).clamp(1.0, 500.0));
         }
         if let Some(tyres) = rd::<u64>(w + 0x1f8).filter(|&t| t > 0x10000) {
             for (i, (peak, sliding)) in own.tyres.iter().enumerate() {
@@ -1436,16 +1456,6 @@ fn write(c: &Comps, own: &Own, h: &Handling, was: Option<Handling>, force: bool)
             wr(dt + UPSHIFT_FIELD, share);
         }
     }
-    if let Some(d) = c.damage
-        && damage
-    {
-        // Damage multipliers: collision (+0x08), deformation (+0x10), engine (+0x14), weapon (+0x0c).
-        for (i, at) in [0x08u64, 0x10, 0x14, 0x0c].into_iter().enumerate() {
-            if force || own.damage[i] > 0.0 || h.damage[i].is_some() {
-                wr(d + at, h.damage[i].unwrap_or(own.damage[i]));
-            }
-        }
-    }
     if let Some(d) = c.downforce
         && downforce
     {
@@ -1496,7 +1506,7 @@ mod tests {
             suspension: None,
             downforce: None,
             drivetrain: Some(0x3333),
-            damage: None,
+            engine: Some(0x4444),
         };
         let mut own = Own::default();
         own.shift_up_delay = 0.1;
@@ -1585,7 +1595,10 @@ fn read_stage(v: Entity) -> bool {
                     } else {
                         0.0
                     };
-                    tracing::info!(vehicle = format!("{ptr:#x}"), mass = own.mass, steer = own.steer, drive_bias = own.drive_bias, awd = ?own.awd, drive_grip = ?own.drive_grip, brake = own.brake, brake_bias = own.brake_bias, final_drive = own.final_drive, tyre_radius = own.tyre_radius, rim_radius = own.rim_radius, tyre_width = ?[own.tyre_width_front, own.tyre_width_rear], traction_bias = own.traction_bias, abs_bias = own.abs_bias, wheel_mass = own.wheel_mass, com = ?own.com, inertia = ?own.inertia, shift = ?[own.shift_up_delay, own.shift_down_delay], redline = own.redline, shift_point = own.shift_point, gears = own.gears, forward = gears, ratios = ?own.ratios, damage = ?own.damage, tyres = own.tyres.len(), axles = own.axles.len(), "horizon handling: the car's own values");
+                    let mut torque_curve = [(0.0f32, 0.0f32); 32];
+                    let torque_curve_len = own.torque_curve.len().min(torque_curve.len());
+                    torque_curve[..torque_curve_len].copy_from_slice(&own.torque_curve[..torque_curve_len]);
+                    tracing::info!(vehicle = format!("{ptr:#x}"), mass = own.mass, steer = own.steer, drive_bias = own.drive_bias, awd = ?own.awd, drive_grip = ?own.drive_grip, brake = own.brake, brake_bias = own.brake_bias, final_drive = own.final_drive, tyre_radius = own.tyre_radius, rim_radius = own.rim_radius, tyre_width = ?[own.tyre_width_front, own.tyre_width_rear], traction_bias = own.traction_bias, abs_bias = own.abs_bias, com = ?own.com, inertia = ?own.inertia, shift = ?[own.shift_up_delay, own.shift_down_delay], redline = own.redline, peak_torque = own.peak_torque, torque_curve = torque_curve_len, shift_point = own.shift_point, gears = own.gears, forward = gears, ratios = ?own.ratios, tyres = own.tyres.len(), axles = own.axles.len(), "horizon handling: the car's own values");
                     *STOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Stock {
                         steer_deg: own.steer.to_degrees(),
                         brake_bias: own.brake_bias,
@@ -1594,19 +1607,19 @@ fn read_stage(v: Entity) -> bool {
                         gears,
                         ratios,
                         redline: own.redline,
+                        peak_torque: own.peak_torque,
+                        torque_curve,
+                        torque_curve_len: torque_curve_len as u8,
                         shift_point: stock_shift_point,
                         front_drive: [own.awd[2], own.awd[3], own.awd[4], own.awd[5]],
                         drive_grip: own.drive_grip,
                         final_drive: own.final_drive,
                         tyre_radius: own.tyre_radius,
-                        tyre_radius_stock: own.tyre_radius,
-                        rim_radius: own.rim_radius,
                         tyre_width_front: own.tyre_width_front,
                         tyre_width_rear: own.tyre_width_rear,
                         traction_bias: own.traction_bias,
                         abs_bias: own.abs_bias,
                         low_speed_traction_loss: own.low_speed_traction_loss,
-                        wheel_mass_kg: own.wheel_mass,
                         travel_up_cm: [up(0), up(1)],
                         travel_down_cm: [down(0), down(1)],
                         com_long_cm: own.com[0] * 100.0,
@@ -1614,7 +1627,6 @@ fn read_stage(v: Entity) -> bool {
                         inertia: own.inertia,
                         shift_up_ms: own.shift_up_delay * 1000.0,
                         shift_down_ms: own.shift_down_delay * 1000.0,
-                        damage: own.damage,
                         ..Stock::default()
                     });
                     car.own = own;
@@ -1833,7 +1845,6 @@ pub(super) fn tick(v: Entity) {
             VT_SUSPENSION => car.comps.suspension = Some(owned),
             VT_DOWNFORCE => car.comps.downforce = Some(owned),
             VT_DRIVETRAIN => car.comps.drivetrain = Some(owned),
-            VT_DAMAGE => car.comps.damage = Some(owned),
             _ => {}
         }
     }
@@ -1908,7 +1919,6 @@ fn needs_resetup(a: Handling, b: Handling) -> bool {
         h.inertia = [None; 3];
         h.shift_up_delay = None;
         h.shift_down_delay = None;
-        h.damage = [None; 4];
         h
     };
     live(a) != live(b)

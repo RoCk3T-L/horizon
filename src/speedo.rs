@@ -53,12 +53,15 @@ impl Assists {
     }
 }
 
-/// Current assist badges. ABS is wired to the native clamp detection; LC and TCR are UI-only
-/// for now. Under the debug build HORIZON_ASSIST_HIDE=lc,tcr hides badges and
-/// HORIZON_ASSIST_FORCE=abs,lc,tcr lights them, for checking the layouts.
+/// Current assist badges: whether each assist is switched on (Settings > Assists) and whether it
+/// is acting right now. ABS is lit while the game's native ABS is clamping a wheel (the probe in
+/// `abs_probe`); its badge follows the ABS switch like TCR and LC do. Under the debug build
+/// HORIZON_ASSIST_HIDE=lc,tcr hides badges and HORIZON_ASSIST_FORCE=abs,lc,tcr lights them, for
+/// checking the layouts.
 fn assists() -> Assists {
+    let abs_on = crate::bench_route::assists::abs_enabled();
     let a = Assists {
-        abs: AssistState { on: true, active: crate::bench_route::abs_active() },
+        abs: AssistState { on: abs_on, active: abs_on && crate::bench_route::abs_active() },
         lc: AssistState { on: crate::bench_route::assists::lc_enabled(), active: crate::bench_route::assists::lc_active() },
         tcr: AssistState { on: crate::bench_route::assists::tcr_enabled(), active: crate::bench_route::assists::tcr_active() },
     };
@@ -191,6 +194,30 @@ pub fn set_offset_y(v: i32) {
 
 pub fn step_offset_y(up: bool) {
     set_offset_y(offset_y() + if up { OFFSET_STEP } else { -OFFSET_STEP });
+}
+
+/// The design height the offsets are stored relative to (a 1080-line screen): saved as fractions of it,
+/// the layout stays the same at any resolution.
+pub const REFERENCE_HEIGHT: f32 = 1080.0;
+
+pub fn offset_x_normalized() -> f32 {
+    offset_x() as f32 / REFERENCE_HEIGHT
+}
+
+pub fn offset_y_normalized() -> f32 {
+    offset_y() as f32 / REFERENCE_HEIGHT
+}
+
+pub fn set_offset_x_normalized(v: f32) {
+    if v.is_finite() {
+        set_offset_x((v * REFERENCE_HEIGHT).round() as i32);
+    }
+}
+
+pub fn set_offset_y_normalized(v: f32) {
+    if v.is_finite() {
+        set_offset_y((v * REFERENCE_HEIGHT).round() as i32);
+    }
 }
 
 pub fn size_percent() -> u32 {
@@ -1164,6 +1191,13 @@ mod tests {
                             "{{\"kind\":\"box\",\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"slant\":{},\"top\":[{},{},{},{}],\"bottom\":[{},{},{},{}]}}",
                             x * k + ow, y * k + oh, w * k, h * k, slant * k,
                             top[0], top[1], top[2], top[3], bottom[0], bottom[1], bottom[2], bottom[3]
+                        ));
+                    }
+                    Item::Line { x0, y0, x1, y1, width, colour, round } => {
+                        json.push_str(&format!(
+                            "{{\"kind\":\"line\",\"x0\":{},\"y0\":{},\"x1\":{},\"y1\":{},\"width\":{},\"round\":{},\"colour\":[{},{},{},{}]}}",
+                            x0 * k + ow, y0 * k + oh, x1 * k + ow, y1 * k + oh, width * k, round * k,
+                            colour[0], colour[1], colour[2], colour[3]
                         ));
                     }
                     Item::Text { x, y, size, face, align, colour, text } => {

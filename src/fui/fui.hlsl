@@ -4,7 +4,7 @@
 // Drawn with premultiplied alpha. Edges are smoothed over a pixel, the slanted ones too.
 //
 // An item is 24 floats (96 bytes): rect (x, y, w, h, target pixels), the atlas cell / material tag
-// (x, y, z: 0 box, >0 glyph, -1 analogue gauge, -2 analogue needle, -3 digital rail, -4 ring),
+// (x, y, z: 0 box, >0 glyph, -1 analogue gauge, -2 analogue needle, -3 digital rail, -4 ring, -6 line),
 // the top colour and the bottom colour (straight, 0-1, alpha last), slant (pixels the top stands right
 // of the bottom), one unused, then four material parameters (for the gauge materials the third is the
 // item's own opacity, 0-1, so a whole layer can fade out).
@@ -354,6 +354,39 @@ float4 wedgeMaterial(float2 p, float4 rect, float4 top, float4 bottom, float4 ex
     return float4(c.rgb * alpha, alpha);
 }
 
+// A line segment of constant width, anti-aliased over a pixel. With round >= half the width it is a
+// capsule (round caps and joins, used for curve strokes so neighbouring segments fuse seamlessly);
+// below that it is a rotated rectangle with corners rounded by round (butt ends, used for gear lines).
+float4 lineMaterial(float2 p, float4 top, float4 extra, float4 prm)
+{
+    float2 a = prm.xy, b = prm.zw;
+    float halfw = max(extra.x, 0.0);
+    float2 d = b - a;
+    float len = length(d);
+    float dist;
+    if (extra.z >= halfw - 1e-4)
+    {
+        float t = len > 1e-4 ? saturate(dot(p - a, d) / (len * len)) : 0.0;
+        float2 closest = a + d * t;
+        dist = length(p - closest) - halfw;
+    }
+    else
+    {
+        float r = min(extra.z, min(halfw, len * 0.5));
+        float2 mid = (a + b) * 0.5;
+        float2 dir = len > 1e-4 ? d / len : float2(1.0, 0.0);
+        float2 nrm = float2(-dir.y, dir.x);
+        float2 q = p - mid;
+        float2 l = float2(dot(q, dir), dot(q, nrm));
+        float2 h = float2(len * 0.5 - r, halfw - r);
+        float2 qq = abs(l) - h;
+        dist = length(max(qq, 0.0)) + min(max(qq.x, qq.y), 0.0) - r;
+    }
+    float cover = saturate(0.5 - dist);
+    float alpha = top.a * cover;
+    return float4(top.rgb * alpha, alpha);
+}
+
 float4 ps(V v) : SV_Target
 {
     float4 rect = load4(v.item, 0);
@@ -392,6 +425,10 @@ float4 ps(V v) : SV_Target
     else if (cell.z == -5.0)
     {
         col = wedgeMaterial(p, rect, top, bottom, extra, prm);
+    }
+    else if (cell.z == -6.0)
+    {
+        col = lineMaterial(p, top, extra, prm);
     }
     else
     {

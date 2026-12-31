@@ -2,8 +2,9 @@
 //!
 //! The tune: engine power as a horsepower target (applied as the game's power multiplier, target over the
 //! car's stock horsepower; when the stock is not known yet, a plain multiplier), and top speed added. Each
-//! new car starts stock, or with its saved tune when auto-load is on; with auto-save on, every change is
-//! kept for that car's model. Saved in `<LARP_DATA_DIR>/horizon/tunes.txt` (one line a model).
+//! new car starts with its saved tune when there is one; every change is kept for that car's model.
+//! Saved in `<LARP_DATA_DIR>/horizon/tunes.txt` (one line a model), with the named presets in
+//! `presets.txt` and the global settings (language, speedometer, driver assists) in `settings.txt`.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -74,17 +75,19 @@ struct State {
     car: Option<u64>,
     /// The setup the game has been told about (None: all of it still has to be, a car was entered).
     pushed: Option<Setup>,
+    /// The global ABS bias last pushed with the handling (outer None: nothing pushed yet).
+    pushed_abs: Option<Option<f32>>,
     saved: BTreeMap<u64, Setup>,
     /// Named presets per car model, in the order they were saved.
     presets: BTreeMap<u64, Vec<Preset>>,
-    autoload: bool,
-    autosave: bool,
     /// A change not yet written, and when it was made: a held slider changes the tune many times a
     /// second, and a file write at every step would put disk work in the menu's own path.
     dirty: bool,
     dirty_at: Option<Instant>,
     presets_dirty: bool,
     presets_dirty_at: Option<Instant>,
+    settings_dirty: bool,
+    settings_dirty_at: Option<Instant>,
 }
 
 /// How long the edits are left to settle before the tunes go to disk.
@@ -96,6 +99,8 @@ static PENDING_MIGRATED: Mutex<Option<[Option<u32>; 9]>> = Mutex::new(None);
 /// The stock horsepower once it settled (bits; 0: not yet), published so the menu can read it without
 /// taking the look's locks.
 static KEPT_HP: AtomicU32 = AtomicU32::new(0);
+/// The front share of ABS braking, shared by every car (None: each car's own).
+static ABS_BIAS: Mutex<Option<f32>> = Mutex::new(None);
 
 fn take_migrated_stance() -> Option<[Option<u32>; 9]> {
     let mut pending = PENDING_MIGRATED.lock().unwrap_or_else(|e| e.into_inner());
@@ -118,89 +123,175 @@ fn presets_path() -> Option<std::path::PathBuf> {
     data_dir().map(|d| d.join("presets.txt"))
 }
 
+fn settings_path() -> Option<std::path::PathBuf> {
+    data_dir().map(|d| d.join("settings.txt"))
+}
+
 fn load() -> State {
     let mut st = State {
         setup: STOCK,
         car: None,
         pushed: None,
+        pushed_abs: None,
         saved: BTreeMap::new(),
         presets: BTreeMap::new(),
-        autoload: true,
-        autosave: true,
         dirty: false,
         dirty_at: None,
         presets_dirty: false,
         presets_dirty_at: None,
+        settings_dirty: false,
+        settings_dirty_at: None,
     };
-    let Some(text) = path().and_then(|p| std::fs::read_to_string(p).ok()) else { return st };
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        if line.starts_with("autoload=") || line.starts_with("autosave=") {
-            // Always on: the menu has no switches for them any more.
-        } else if let Some(v) = line.strip_prefix("smoke=") {
-            crate::bench_route::smoke::set_level(v.trim().parse().unwrap_or(0));
-        } else if let Some(v) = line.strip_prefix("lang=") {
-            // Written by the menu's Settings row; HORIZON_LANG still wins when it is set.
-            if std::env::var_os("HORIZON_LANG").is_none()
-                && let Some(l) = crate::lang::from_code(v.trim())
-            {
-                crate::lang::set(l);
+    let mut migrated_settings = false;
+    if let Some(text) = settings_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            parse_setting_line(line, false);
+        }
+    } else if let Some(text) = path().and_then(|p| std::fs::read_to_string(p).ok()) {
+        // First run of the split files: the global settings still sit at the head of tunes.txt.
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            if parse_setting_line(line, true) {
+                migrated_settings = true;
             }
-        } else if let Some(v) = line.strip_prefix("speedo=") {
-            // Written by the menu's Settings row; a missing or unknown value stays Analogue.
-            if let Some(style) = crate::speedo::Style::from_code(v.trim()) {
-                crate::speedo::set_style(style);
+        }
+    }
+    if let Some(text) = path().and_then(|p| std::fs::read_to_string(p).ok()) {
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            if let Some(rest) = line.strip_prefix("car ") {
+                let mut parts = rest.split_whitespace();
+                let Some(model) = parts.next().and_then(parse_model) else { continue };
+                let setup = parse_setup(&mut parts);
+                st.saved.insert(model, setup);
             }
-        } else if let Some(v) = line.strip_prefix("speedo_x=") {
-            if let Ok(x) = v.trim().parse::<i32>() {
-                crate::speedo::set_offset_x(x);
-            }
-        } else if let Some(v) = line.strip_prefix("speedo_y=") {
-            if let Ok(y) = v.trim().parse::<i32>() {
-                crate::speedo::set_offset_y(y);
-            }
-        } else if let Some(v) = line.strip_prefix("speedo_size=") {
-            if let Ok(size) = v.trim().parse::<u32>() {
-                crate::speedo::set_size_percent(size);
-            }
-        } else if let Some(v) = line.strip_prefix("tcr=") {
-            crate::bench_route::assists::set_tcr_enabled(v.trim() == "1" || v.trim() == "true");
-        } else if let Some(v) = line.strip_prefix("tcr_slip=") {
-            if let Ok(n) = v.trim().parse::<u32>() {
-                crate::bench_route::assists::set_tcr_slip_percent(n);
-            }
-        } else if let Some(v) = line.strip_prefix("tcr_cut=") {
-            if let Ok(n) = v.trim().parse::<u32>() {
-                crate::bench_route::assists::set_tcr_cut_percent(n);
-            }
-        } else if let Some(v) = line.strip_prefix("lc=") {
-            crate::bench_route::assists::set_lc_enabled(v.trim() == "1" || v.trim() == "true");
-        } else if let Some(v) = line.strip_prefix("lc_rpm=") {
-            if let Ok(n) = v.trim().parse::<u32>() {
-                crate::bench_route::assists::set_lc_rpm_percent(n);
-            }
-        } else if let Some(rest) = line.strip_prefix("car ") {
-            let mut parts = rest.split_whitespace();
-            let Some(model) = parts.next().and_then(parse_model) else { continue };
-            let setup = parse_setup(&mut parts);
-            st.saved.insert(model, setup);
         }
     }
     load_presets(&mut st);
+    if migrated_settings {
+        // Rewrite tunes.txt without the old global lines, and keep the settings in their own file.
+        write(&st);
+        write_settings();
+    }
     tracing::info!(
         cars = st.saved.len(),
         presets = st.presets.values().map(Vec::len).sum::<usize>(),
-        autoload = st.autoload,
-        autosave = st.autosave,
         "horizon: saved tunes read"
     );
     st
+}
+
+/// Applies one global settings line; true when the line is a setting. `legacy_tunes` reads the old
+/// layout in tunes.txt, where the speedometer offsets were whole 1080-line units.
+fn parse_setting_line(line: &str, legacy_tunes: bool) -> bool {
+    if let Some(v) = line.strip_prefix("smoke=") {
+        crate::bench_route::smoke::set_level(v.trim().parse().unwrap_or(0));
+    } else if let Some(v) = line.strip_prefix("lang=") {
+        // Written by the menu's Settings row; HORIZON_LANG still wins when it is set.
+        if std::env::var_os("HORIZON_LANG").is_none()
+            && let Some(l) = crate::lang::from_code(v.trim())
+        {
+            crate::lang::set(l);
+        }
+    } else if let Some(v) = line.strip_prefix("speedo=") {
+        // Written by the menu's Settings row; a missing or unknown value stays Analogue.
+        if let Some(style) = crate::speedo::Style::from_code(v.trim()) {
+            crate::speedo::set_style(style);
+        }
+    } else if let Some(v) = line.strip_prefix("speedo_x=") {
+        if legacy_tunes {
+            if let Ok(x) = v.trim().parse::<i32>() {
+                crate::speedo::set_offset_x(x);
+            }
+        } else if let Ok(x) = v.trim().parse::<f32>() {
+            crate::speedo::set_offset_x_normalized(x);
+        }
+    } else if let Some(v) = line.strip_prefix("speedo_y=") {
+        if legacy_tunes {
+            if let Ok(y) = v.trim().parse::<i32>() {
+                crate::speedo::set_offset_y(y);
+            }
+        } else if let Ok(y) = v.trim().parse::<f32>() {
+            crate::speedo::set_offset_y_normalized(y);
+        }
+    } else if let Some(v) = line.strip_prefix("speedo_size=") {
+        if let Ok(size) = v.trim().parse::<u32>() {
+            crate::speedo::set_size_percent(size);
+        }
+    } else if let Some(v) = line.strip_prefix("tcr=") {
+        crate::bench_route::assists::set_tcr_enabled(v.trim() == "1" || v.trim() == "true");
+    } else if let Some(v) = line.strip_prefix("tcr_slip=") {
+        if let Ok(n) = v.trim().parse::<u32>() {
+            crate::bench_route::assists::set_tcr_slip_percent(n);
+        }
+    } else if let Some(v) = line.strip_prefix("tcr_cut=") {
+        if let Ok(n) = v.trim().parse::<u32>() {
+            crate::bench_route::assists::set_tcr_cut_percent(n);
+        }
+    } else if let Some(v) = line.strip_prefix("lc=") {
+        crate::bench_route::assists::set_lc_enabled(v.trim() == "1" || v.trim() == "true");
+    } else if let Some(v) = line.strip_prefix("lc_rpm=") {
+        if let Ok(n) = v.trim().parse::<u32>() {
+            crate::bench_route::assists::set_lc_rpm_percent(n);
+        }
+    } else if let Some(v) = line.strip_prefix("abs=") {
+        crate::bench_route::assists::set_abs_enabled(v.trim() == "1" || v.trim() == "true");
+    } else if let Some(v) = line.strip_prefix("abs_bias=") {
+        match v.trim() {
+            "-" | "" => store_abs_bias(None),
+            s => {
+                if let Ok(x) = s.parse::<f32>() {
+                    store_abs_bias(Some(x));
+                }
+            }
+        }
+    } else {
+        return false;
+    }
+    true
+}
+
+fn store_abs_bias(v: Option<f32>) {
+    *ABS_BIAS.lock().unwrap_or_else(|e| e.into_inner()) = v.map(|x| x.clamp(0.0, 1.0));
+}
+
+/// The front share of ABS braking, shared by every car (None: each car's own).
+pub fn abs_bias() -> Option<f32> {
+    *ABS_BIAS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Sets the global ABS bias (None: the car's own), applies it and keeps it in the settings file.
+pub fn set_abs_bias(v: Option<f32>) {
+    store_abs_bias(v);
+    with(|st| {
+        mark_settings(st);
+        if st.car.is_some() {
+            push(st);
+        }
+    });
+}
+
+/// Steps the global ABS bias, and keeps it in the settings file.
+pub fn step_abs_bias(up: bool) {
+    let own = handling::stock().map_or(0.5, |o| o.abs_bias);
+    let mut v = abs_bias();
+    step_abs(&mut v, own, up, 0.02, 0.0, 1.0);
+    set_abs_bias(v);
+}
+
+/// The ABS bias row's text, whether it differs from the car's own, and its bar.
+pub fn abs_bias_text() -> (String, bool, f32) {
+    let t = lang::t();
+    let own = handling::stock().map_or(0.5, |o| o.abs_bias);
+    let set = abs_bias();
+    let v = set.unwrap_or(own);
+    (fill(t.bias_front, &[&format!("{:.0}", v * 100.0)]), set.is_some(), v.clamp(0.0, 1.0))
 }
 
 fn parse_model(s: &str) -> Option<u64> {
     u64::from_str_radix(s.trim_start_matches("0x"), 16).ok()
 }
 
-/// Reads the fields of a `car` or `preset` line into a setup.
+/// Reads the fields of a `car` or `preset` line into a setup. Older save keys are still read for
+/// migration, but are never written again.
 fn parse_setup<'a>(parts: &mut impl Iterator<Item = &'a str>) -> Setup {
     let mut setup = STOCK;
     for kv in parts.by_ref() {
@@ -295,7 +386,6 @@ fn parse_setup<'a>(parts: &mut impl Iterator<Item = &'a str>) -> Setup {
                     "trkr" => setup.wheels.track_rear = opt(v).unwrap_or(0.0),
                     "trb" => h.traction_bias = opt(v),
                     "lst" => h.low_speed_traction_loss = opt(v),
-                    "absb" => h.abs_bias = opt(v),
                     "tuf" => h.travel_up_front = opt(v),
                     "tur" => h.travel_up_rear = opt(v),
                     "tdf" => h.travel_down_front = opt(v),
@@ -378,7 +468,7 @@ fn parse_preset_line(line: &str) -> Option<(u64, Preset)> {
         }
     }
     let name = name?;
-    let setup = parse_setup(&mut fields.into_iter());
+    let setup = canonical_preset(&parse_setup(&mut fields.into_iter()));
     Some((model, Preset { name, setup }))
 }
 
@@ -398,22 +488,6 @@ fn load_presets(st: &mut State) {
 fn write(st: &State) {
     let Some(path) = path() else { return };
     let mut out = String::from("# HORIZON saved tunes: one car model a line (hp: engine power asked; top: mph added)\n");
-    out += &format!(
-        "autoload={}\nautosave={}\nsmoke={}\nlang={}\nspeedo={}\nspeedo_x={}\nspeedo_y={}\nspeedo_size={}\ntcr={}\ntcr_slip={}\ntcr_cut={}\nlc={}\nlc_rpm={}\n",
-        u8::from(st.autoload),
-        u8::from(st.autosave),
-        crate::bench_route::smoke::level(),
-        crate::lang::lang().code(),
-        crate::speedo::style().code(),
-        crate::speedo::offset_x(),
-        crate::speedo::offset_y(),
-        crate::speedo::size_percent(),
-        u8::from(crate::bench_route::assists::tcr_enabled()),
-        crate::bench_route::assists::tcr_slip_percent(),
-        crate::bench_route::assists::tcr_cut_percent(),
-        u8::from(crate::bench_route::assists::lc_enabled()),
-        crate::bench_route::assists::lc_rpm_percent()
-    );
     for (model, s) in &st.saved {
         out += &format!("car {model:#018x} {} # {}\n", setup_fields(s), car_name(*model));
     }
@@ -425,8 +499,49 @@ fn write(st: &State) {
     }
 }
 
+/// Writes the global settings (interface, speedometer, driver assists), shared by every car.
+fn write_settings() {
+    let Some(path) = settings_path() else { return };
+    let mut out = String::from(
+        "# HORIZON settings v1: interface, speedometer and driver assists (shared by every car)\n",
+    );
+    out += &format!(
+        "lang={}\nspeedo={}\nspeedo_x={:.6}\nspeedo_y={:.6}\nspeedo_size={}\nsmoke={}\ntcr={}\ntcr_slip={}\ntcr_cut={}\nlc={}\nlc_rpm={}\nabs={}\n",
+        crate::lang::lang().code(),
+        crate::speedo::style().code(),
+        crate::speedo::offset_x_normalized(),
+        crate::speedo::offset_y_normalized(),
+        crate::speedo::size_percent(),
+        crate::bench_route::smoke::level(),
+        u8::from(crate::bench_route::assists::tcr_enabled()),
+        crate::bench_route::assists::tcr_slip_percent(),
+        crate::bench_route::assists::tcr_cut_percent(),
+        u8::from(crate::bench_route::assists::lc_enabled()),
+        crate::bench_route::assists::lc_rpm_percent(),
+        u8::from(crate::bench_route::assists::abs_enabled())
+    );
+    if let Some(v) = abs_bias() {
+        out += &format!("abs_bias={v:.3}\n");
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&path, out) {
+        tracing::warn!(error = %e, "horizon: settings not written");
+    }
+}
+
 /// The fields of a tune, shared by `tunes.txt`'s `car` lines and `presets.txt`'s `preset` lines.
 fn setup_fields(s: &Setup) -> String {
+    setup_fields_with(s, true)
+}
+
+/// A preset's fields: the whole car setup except the volume, which stays a car preference.
+fn preset_fields(s: &Setup) -> String {
+    setup_fields_with(s, false)
+}
+
+fn setup_fields_with(s: &Setup, with_volume: bool) -> String {
     let hp = s.hp.map_or("-".to_owned(), |h| format!("{h:.0}"));
     let h = &s.h;
     let mut extra = format!(
@@ -473,9 +588,6 @@ fn setup_fields(s: &Setup) -> String {
     if let Some(v) = h.low_speed_traction_loss {
         extra += &format!(" lst={v:.3}");
     }
-    if let Some(v) = h.abs_bias {
-        extra += &format!(" absb={v:.3}");
-    }
     if let Some(v) = h.travel_up_front {
         extra += &format!(" tuf={v:.1}");
     }
@@ -507,9 +619,12 @@ fn setup_fields(s: &Setup) -> String {
     }
     let wh = &s.wheels;
     extra += &format!(
-        " camf={:.1} camr={:.1} trkf={:.3} trkr={:.3} vol={:.0}",
-        wh.camber_front, wh.camber_rear, wh.track_front, wh.track_rear, s.volume
+        " camf={:.1} camr={:.1} trkf={:.3} trkr={:.3}",
+        wh.camber_front, wh.camber_rear, wh.track_front, wh.track_rear
     );
+    if with_volume {
+        extra += &format!(" vol={:.0}", s.volume);
+    }
     if s.cam > 0 {
         extra += &format!(" cam={}", s.cam);
     }
@@ -521,7 +636,81 @@ fn setup_fields(s: &Setup) -> String {
             extra += &format!(" stance{i}={item:#010x}");
         }
     }
-    format!("hp={hp} mult={:.2} top={}{extra}", s.mult, s.top_add)
+    let mult = if s.hp.is_none() { format!(" mult={:.2}", s.mult) } else { String::new() };
+    format!("hp={hp}{mult} top={}{extra}", s.top_add)
+}
+
+fn round_to(v: f32, scale: f32) -> f32 {
+    (v * scale).round() / scale
+}
+
+fn round_opt(v: Option<f32>, scale: f32) -> Option<f32> {
+    v.map(|x| round_to(x, scale))
+}
+
+/// Rounds a tune to the precision the saved file keeps: a preset loaded from disk and the same tune
+/// stepped in the menu compare equal, whatever float noise the steps left behind.
+fn canonical(s: &Setup) -> Setup {
+    let mut c = *s;
+    c.hp = round_opt(c.hp, 1.0);
+    c.mult = round_to(c.mult, 100.0);
+    c.volume = round_to(c.volume, 1.0);
+    let h = &mut c.h;
+    for v in [
+        &mut h.grip_front,
+        &mut h.grip_rear,
+        &mut h.steer,
+        &mut h.brake,
+        &mut h.handbrake,
+        &mut h.bump_front,
+        &mut h.bump_rear,
+        &mut h.rebound_front,
+        &mut h.rebound_rear,
+        &mut h.spring_a_front,
+        &mut h.spring_a_rear,
+        &mut h.spring_b_front,
+        &mut h.spring_b_rear,
+        &mut h.mass,
+        &mut h.downforce_front,
+        &mut h.downforce_rear,
+        &mut h.drag,
+        &mut h.drive_grip_front,
+        &mut h.drive_grip_rear,
+        &mut h.final_drive,
+    ] {
+        *v = round_to(*v, 100.0);
+    }
+    for k in &mut h.ratios {
+        *k = round_to(*k, 100.0);
+    }
+    h.brake_bias = round_opt(h.brake_bias, 100.0);
+    h.drive_bias = round_opt(h.drive_bias, 100.0);
+    h.front_drive = h.front_drive.map(|v| round_opt(v, 100.0));
+    h.traction_bias = round_opt(h.traction_bias, 1000.0);
+    h.low_speed_traction_loss = round_opt(h.low_speed_traction_loss, 1000.0);
+    h.travel_up_front = round_opt(h.travel_up_front, 10.0);
+    h.travel_up_rear = round_opt(h.travel_up_rear, 10.0);
+    h.travel_down_front = round_opt(h.travel_down_front, 10.0);
+    h.travel_down_rear = round_opt(h.travel_down_rear, 10.0);
+    h.com_long = round_opt(h.com_long, 10.0);
+    h.com_height = round_opt(h.com_height, 10.0);
+    h.inertia = h.inertia.map(|v| round_opt(v, 1000.0));
+    h.shift_up_delay = round_opt(h.shift_up_delay, 1.0);
+    h.shift_down_delay = round_opt(h.shift_down_delay, 1.0);
+    h.shift_point = round_opt(h.shift_point, 1.0);
+    h.abs_bias = None;
+    c.wheels.camber_front = round_to(c.wheels.camber_front, 10.0);
+    c.wheels.camber_rear = round_to(c.wheels.camber_rear, 10.0);
+    c.wheels.track_front = round_to(c.wheels.track_front, 1000.0);
+    c.wheels.track_rear = round_to(c.wheels.track_rear, 1000.0);
+    c
+}
+
+/// A preset's canonical setup: the whole car setup except the volume, which is not part of a preset.
+fn canonical_preset(s: &Setup) -> Setup {
+    let mut p = canonical(s);
+    p.volume = 0.0;
+    p
 }
 
 fn write_presets(st: &State) {
@@ -532,7 +721,7 @@ fn write_presets(st: &State) {
             out += &format!(
                 "preset {model:#018x} name={} {} # {}\n",
                 encode_name(&p.name),
-                setup_fields(&p.setup),
+                preset_fields(&p.setup),
                 p.name.replace(['\n', '\r'], " ")
             );
         }
@@ -568,6 +757,11 @@ pub fn save_pending() {
             st.presets_dirty = false;
             st.presets_dirty_at = None;
         }
+        if st.settings_dirty {
+            write_settings();
+            st.settings_dirty = false;
+            st.settings_dirty_at = None;
+        }
     });
 }
 
@@ -581,7 +775,10 @@ pub fn presets() -> Vec<PresetInfo> {
         let Some(model) = current_model(st) else { return Vec::new() };
         st.presets
             .get(&model)
-            .map(|list| list.iter().map(|p| PresetInfo { name: p.name.clone(), loaded: p.setup == st.setup }).collect())
+            .map(|list| {
+                let now = canonical_preset(&st.setup);
+                list.iter().map(|p| PresetInfo { name: p.name.clone(), loaded: p.setup == now }).collect()
+            })
             .unwrap_or_default()
     })
 }
@@ -591,7 +788,10 @@ pub fn presets() -> Vec<PresetInfo> {
 pub fn preset_row_text() -> String {
     with(|st| {
         if let Some(model) = current_model(st)
-            && let Some(p) = st.presets.get(&model).and_then(|list| list.iter().find(|p| p.setup == st.setup))
+            && let Some(p) = st
+                .presets
+                .get(&model)
+                .and_then(|list| list.iter().find(|p| p.setup == canonical_preset(&st.setup)))
         {
             return p.name.clone();
         }
@@ -618,7 +818,7 @@ pub fn preset_name_char(c: char) -> bool {
 pub fn save_preset(name: &str) -> Option<String> {
     with(|st| {
         let model = current_model(st)?;
-        let setup = st.setup;
+        let setup = canonical_preset(&st.setup);
         let list = st.presets.entry(model).or_default();
         if list.len() >= PRESET_MAX {
             return None;
@@ -636,8 +836,12 @@ pub fn load_preset(index: usize) -> Option<String> {
     with(|st| {
         let model = current_model(st)?;
         let p = st.presets.get(&model)?.get(index)?.clone();
+        // The volume is a car preference outside presets: keep the one the car has now.
+        let volume = st.setup.volume;
         st.setup = p.setup;
+        st.setup.volume = volume;
         st.pushed = None;
+        st.pushed_abs = None;
         st.saved.insert(model, st.setup);
         st.dirty = true;
         st.dirty_at = Some(Instant::now());
@@ -651,7 +855,7 @@ pub fn load_preset(index: usize) -> Option<String> {
 pub fn overwrite_preset(index: usize) -> Option<String> {
     with(|st| {
         let model = current_model(st)?;
-        let setup = st.setup;
+        let setup = canonical_preset(&st.setup);
         let list = st.presets.get_mut(&model)?;
         let p = list.get_mut(index)?;
         p.setup = setup;
@@ -756,6 +960,11 @@ fn multiplier(s: &Setup) -> f32 {
     }
 }
 
+/// The engine power multiplier the current tune asks for (1.0 stock): the power chart scales by it.
+pub fn power_scale(s: &Setup) -> f32 {
+    multiplier(s)
+}
+
 /// Tells the game what the setup asks for, and only that: every step of a slider used to re-apply the whole
 /// tune (stance and wheels included, which take the game's locks), which is what made a held slider stutter.
 fn push(st: &mut State) {
@@ -765,8 +974,10 @@ fn push(st: &mut State) {
     if fresh || s.hp != was.hp || s.mult != was.mult || s.top_add != was.top_add {
         game::set_tune(game::Tune { power: multiplier(&s), top_speed_add: s.top_add as f32 * 0.447_04 });
     }
-    if fresh || s.h != was.h {
-        handling::set(s.h);
+    let mut h = s.h;
+    h.abs_bias = abs_bias();
+    if fresh || s.h != was.h || st.pushed_abs != Some(h.abs_bias) {
+        handling::set(h);
     }
     if fresh || s.stance != was.stance {
         crate::bench_route::stance::set_all(s.stance);
@@ -784,6 +995,7 @@ fn push(st: &mut State) {
         crate::bench_route::carvol::set_cam(s.cam);
     }
     st.pushed = Some(s);
+    st.pushed_abs = Some(h.abs_bias);
 }
 
 /// One look, each input poll: a new car starts stock, or with its saved tune (auto-load).
@@ -801,6 +1013,11 @@ pub fn tick() {
             write_presets(st);
             st.presets_dirty = false;
             st.presets_dirty_at = None;
+        }
+        if st.settings_dirty && st.settings_dirty_at.is_some_and(|at| at.elapsed() >= SAVE_AFTER) {
+            write_settings();
+            st.settings_dirty = false;
+            st.settings_dirty_at = None;
         }
         if car.is_none() || car == st.car {
             // The stock reading may come after the car did: the multiplier follows it.
@@ -823,9 +1040,10 @@ pub fn tick() {
         st.car = car;
         // A new car has had none of it: the whole tune is pushed again.
         st.pushed = None;
+        st.pushed_abs = None;
         let model = car.unwrap_or_default();
         st.setup = match st.saved.get(&model) {
-            Some(s) if st.autoload => {
+            Some(s) => {
                 tracing::info!(
                     car = %car_name(model),
                     hp = ?s.hp,
@@ -855,57 +1073,52 @@ pub fn setup() -> Setup {
     with(|st| st.setup)
 }
 
-/// Picks the interface language, and keeps it in the tunes file for the next start.
+/// Picks the interface language, and keeps it in the settings file for the next start.
 pub fn set_language(l: crate::lang::Lang) {
     // Reads the file first (its saved language included), so the pick made here wins.
     with(|st| {
         crate::lang::set(l);
-        st.dirty = true;
-        st.dirty_at = Some(Instant::now());
+        mark_settings(st);
     });
 }
 
-/// Steps the speedometer style (Analogue -> Digital -> Off), and keeps it in the tunes file.
+/// Steps the speedometer style (Analogue -> Digital -> Off), and keeps it in the settings file.
 pub fn step_speedometer(up: bool) {
     // Reads the file first (its saved style included), so the pick made here wins.
     with(|st| {
         let next = crate::speedo::style().cycle(up);
         crate::speedo::set_style(next);
-        st.dirty = true;
-        st.dirty_at = Some(Instant::now());
+        mark_settings(st);
     });
 }
 
-/// Steps the speedometer's horizontal offset, and keeps it in the tunes file.
+/// Steps the speedometer's horizontal offset, and keeps it in the settings file.
 pub fn step_speedo_offset_x(up: bool) {
     with(|st| {
         crate::speedo::step_offset_x(up);
-        st.dirty = true;
-        st.dirty_at = Some(Instant::now());
+        mark_settings(st);
     });
 }
 
-/// Steps the speedometer's vertical offset, and keeps it in the tunes file.
+/// Steps the speedometer's vertical offset, and keeps it in the settings file.
 pub fn step_speedo_offset_y(up: bool) {
     with(|st| {
         crate::speedo::step_offset_y(up);
-        st.dirty = true;
-        st.dirty_at = Some(Instant::now());
+        mark_settings(st);
     });
 }
 
-/// Steps the speedometer's size, and keeps it in the tunes file.
+/// Steps the speedometer's size, and keeps it in the settings file.
 pub fn step_speedo_size(up: bool) {
     with(|st| {
         crate::speedo::step_size(up);
-        st.dirty = true;
-        st.dirty_at = Some(Instant::now());
+        mark_settings(st);
     });
 }
 
 fn mark_settings(st: &mut State) {
-    st.dirty = true;
-    st.dirty_at = Some(Instant::now());
+    st.settings_dirty = true;
+    st.settings_dirty_at = Some(Instant::now());
 }
 
 /// Turns traction control on or off, and keeps it in the tunes file.
@@ -940,6 +1153,14 @@ pub fn set_lc_enabled(on: bool) {
     });
 }
 
+/// Turns ABS on or off, and keeps it in the tunes file.
+pub fn set_abs_enabled(on: bool) {
+    with(|st| {
+        crate::bench_route::assists::set_abs_enabled(on);
+        mark_settings(st);
+    });
+}
+
 /// Steps the launch control target RPM, and keeps it in the tunes file.
 pub fn step_lc_rpm(up: bool) {
     with(|st| {
@@ -948,14 +1169,12 @@ pub fn step_lc_rpm(up: bool) {
     });
 }
 
-/// Changes the tune; auto-saved for this car when auto-save is on.
+/// Changes the tune; auto-saved for this car.
 pub fn change(f: impl FnOnce(&mut Setup)) {
     with(|st| {
         f(&mut st.setup);
         push(st);
-        if st.autosave
-            && let Some(c) = st.car
-        {
+        if let Some(c) = st.car {
             st.saved.insert(c, st.setup);
             st.dirty = true;
             st.dirty_at = Some(Instant::now());
@@ -1069,7 +1288,6 @@ pub enum HRow {
     TravelDownRear,
     ComLong,
     ComHeight,
-    AbsBias,
     ShiftUp,
     ShiftDown,
     InertiaX,
@@ -1120,7 +1338,6 @@ impl HRow {
             HRow::LowSpeedTraction => t.h_low_speed_traction.to_owned(),
             HRow::ComLong => t.h_com_long.to_owned(),
             HRow::ComHeight => t.h_com_height.to_owned(),
-            HRow::AbsBias => t.h_abs_bias.to_owned(),
             HRow::ShiftUp => t.h_shift_up.to_owned(),
             HRow::ShiftDown => t.h_shift_down.to_owned(),
             HRow::InertiaX => t.h_inertia_x.to_owned(),
@@ -1224,7 +1441,6 @@ pub fn step_handling(row: HRow, up: bool) {
             HRow::TravelDownRear => step_abs(&mut h.travel_down_rear, own.travel_down_cm[1], up, 0.5, -60.0, -0.5),
             HRow::ComLong => step_abs(&mut h.com_long, own.com_long_cm, up, 1.0, -100.0, 100.0),
             HRow::ComHeight => step_abs(&mut h.com_height, own.com_height_cm, up, 1.0, -100.0, 100.0),
-            HRow::AbsBias => step_opt(&mut h.abs_bias, own.abs_bias, up, 0.02),
             HRow::ShiftUp => step_abs(&mut h.shift_up_delay, own.shift_up_ms, up, 10.0, 0.0, 1000.0),
             HRow::ShiftDown => step_abs(&mut h.shift_down_delay, own.shift_down_ms, up, 10.0, 0.0, 1000.0),
             HRow::InertiaX => step_abs(&mut h.inertia[0], own.inertia[0], up, 0.05, 0.1, 5.0),
@@ -1450,10 +1666,6 @@ pub fn handling_text(row: HRow, s: &Setup) -> (String, bool, f32) {
             Some(o) => signed_cm(h.com_height, o.com_height_cm, -100.0, 100.0),
             None => (t.get_in_a_car.to_owned(), false, -1.0),
         },
-        HRow::AbsBias => {
-            let v = h.abs_bias.or(own.map(|o| o.abs_bias)).unwrap_or(0.5);
-            (fill(t.bias_front, &[&format!("{:.0}", v * 100.0)]), h.abs_bias.is_some(), v.clamp(0.0, 1.0))
-        }
         HRow::ShiftUp => match own {
             Some(o) => abs_value(h.shift_up_delay, o.shift_up_ms, "MS", 0, 0.0, 1000.0),
             None => (t.get_in_a_car.to_owned(), false, -1.0),
@@ -1719,7 +1931,6 @@ mod tests {
     fn a_setup_round_trips_through_the_saved_fields() {
         let mut s = STOCK;
         s.hp = Some(450.0);
-        s.mult = 1.25;
         s.top_add = 20;
         s.h.grip_front = 1.15;
         s.h.grip_rear = 0.85;
@@ -1729,7 +1940,6 @@ mod tests {
         s.h.shift_point = Some(5600.0);
         s.h.traction_bias = Some(0.4);
         s.h.low_speed_traction_loss = Some(0.5);
-        s.h.abs_bias = Some(0.6);
         s.h.travel_up_front = Some(12.0);
         s.h.com_long = Some(-3.0);
         s.h.inertia[0] = Some(1.2);
@@ -1741,8 +1951,15 @@ mod tests {
         s.cam = 2;
         s.stance[7] = Some(0x5dab_d1fe);
         let line = setup_fields(&s);
+        assert!(!line.contains("mult="), "the multiplier is only saved when there is no hp target");
         let parsed = parse_setup(&mut line.split_whitespace());
         assert_eq!(parsed, s);
+        // Without a stock horsepower reading the multiplier is what is saved.
+        let mut m = STOCK;
+        m.mult = 1.25;
+        let line = setup_fields(&m);
+        assert!(line.contains("mult=1.25"));
+        assert_eq!(parse_setup(&mut line.split_whitespace()), m);
     }
 
     #[test]
@@ -1761,17 +1978,25 @@ mod tests {
     }
 
     #[test]
-    fn a_preset_line_round_trips() {
+    fn a_preset_line_round_trips_without_the_volume() {
         let model = 0x4892_be1f_9e76_de37u64;
         let mut s = STOCK;
         s.hp = Some(450.0);
         s.h.shift_up_delay = Some(120.0);
         s.h.final_drive = 0.8;
+        s.volume = 5.0;
         s.stance[7] = Some(0x5dab_d1fe);
-        let line = format!("preset {model:#018x} name={} {} # {}\n", encode_name("Stage 1"), setup_fields(&s), "Stage 1");
+        let fields = preset_fields(&s);
+        assert!(!fields.contains("vol="), "a preset does not carry the car's volume");
+        let line = format!("preset {model:#018x} name={} {} # {}\n", encode_name("Stage 1"), fields, "Stage 1");
         let (got_model, preset) = parse_preset_line(&line).expect("parsed");
         assert_eq!(got_model, model);
         assert_eq!(preset.name, "Stage 1");
-        assert_eq!(preset.setup, s);
+        assert_eq!(preset.setup.volume, 0.0);
+        assert_eq!(preset.setup, canonical_preset(&s));
+        // Stepping float noise away from a stored value still matches the preset.
+        let mut noisy = s;
+        noisy.h.final_drive = 0.800_000_1;
+        assert_eq!(preset.setup, canonical_preset(&noisy));
     }
 }

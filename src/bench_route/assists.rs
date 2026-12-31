@@ -3,26 +3,20 @@
 //! control loop is quicker than the 20 Hz idle look.
 //!
 //! TCR reads the game's own per-wheel slip (the same getter the burnout smoke uses) on the
-//! driven wheels and cuts the engine's drive in two places, both driven by one PID controller on
-//! the filtered slip (proportional band 1.2 slip over the limit, derivative damping, an integral
-//! capped at TCR_INTEGRAL_MAX for the steady error, hysteresis and a gentler release so the power
-//! comes back without re-spinning the tyres):
-//!
-//! - the throttle the vehicle's control component takes (the short-lived pedal write LC uses,
-//!   which outranks the player's own throttle while it lasts): written as `throttle x each` every
-//!   tick while the cut is on;
-//! - the per-wheel drive force (physics wheel +0x0c), clamped by the ABS hook in `abs_probe`, for
-//!   the player's driven wheels.
-//!
-//! `cut` (0..1) is the share of drive the controller takes off: the TC power cut setting caps it
-//! and the TC slip limit is the slip it regulates to. The throttle override carries most of the
-//! cut (`(1 - cut)^0.75`) and the drive clamp the rest (`(1 - cut)^0.25`), so with both working
-//! the drive left is exactly 1 - cut. The integral is capped so a smaller power cut is not
+//! driven wheels and cuts the engine's drive in one place only: the throttle the vehicle's
+//! control component takes (the short-lived pedal write LC uses, which outranks the player's own
+//! throttle while it lasts). A PID controller on the filtered slip (proportional band 1.2 slip
+//! over the limit, derivative damping, an integral capped at TCR_INTEGRAL_MAX for the steady
+//! error, hysteresis and a gentler release so the power comes back without re-spinning the
+//! tyres) sets `cut` (0..1), the share of drive taken off, written every tick as
+//! `throttle x (1 - cut)` while the cut is on. The TC power cut setting caps `cut` and the TC
+//! slip limit is the slip it regulates to. The integral is capped so a smaller power cut is not
 //! cancelled by it: the slip the controller settles at rises as the setting drops (full authority
 //! holds the limit, half settles above it, little barely helps).
 //!
-//! The cheat power native carries only the menu's engine power tune (`menu power - 1`, an
-//! increase over stock); TCR does not use it (it did not bite on this build).
+//! The per-wheel drive-force clamp (physics wheel +0x0c in the ABS hook) and the cheat power
+//! native are not used by TCR: the clamp did not bite on this build and the native carries only
+//! the menu's engine power tune (`menu power - 1`, an increase over stock).
 //!
 //! LC holds the engine on a target share of the redline while the player holds brake/handbrake
 //! and throttle at a standstill, by injecting short-lived throttle inputs through the vehicle's
@@ -31,7 +25,7 @@
 //! overwritten, so they stay readable through VI_GET_VEHICLE_CONTROL_INPUT.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{Entity, call, f, read};
@@ -49,6 +43,8 @@ pub const TCR_CUT_MIN: u32 = 20;
 pub const TCR_CUT_MAX: u32 = 100;
 const TCR_CUT_STEP: u32 = 5;
 const LC_ENABLED_DEFAULT: bool = false;
+/// ABS starts on (the game's own); the Settings > Assists switch turns it off.
+const ABS_ENABLED_DEFAULT: bool = true;
 pub const LC_RPM_DEFAULT: u32 = 60;
 pub const LC_RPM_MIN: u32 = 30;
 pub const LC_RPM_MAX: u32 = 90;
@@ -83,30 +79,22 @@ const KEY_GAS: u32 = 0xEA01_51DC;
 const KEY_BRAKE: u32 = 0x0E83_633C;
 const KEY_HANDBRAKE: u32 = 0x281E_61A5;
 
+/// The ABS gate bit in a wheel info's flag word (+0x1198). The wheel update only calls the ABS
+/// state machine while it is set; the game derives it at wheel set-up as
+/// `~(WheelsHandlingData.Flags & 0x100000)` (the handling's "no ABS" bit).
+const WHEEL_ABS_BIT: u64 = 0x10_0000;
+/// The wheels' flag word offset in a wheel info object.
+const WHEEL_FLAGS: u64 = 0x1198;
+
 static TCR_ENABLED: AtomicBool = AtomicBool::new(TCR_ENABLED_DEFAULT);
 static TCR_SLIP: AtomicU32 = AtomicU32::new(TCR_SLIP_DEFAULT);
 static TCR_CUT: AtomicU32 = AtomicU32::new(TCR_CUT_DEFAULT);
 static LC_ENABLED: AtomicBool = AtomicBool::new(LC_ENABLED_DEFAULT);
+static ABS_ENABLED: AtomicBool = AtomicBool::new(ABS_ENABLED_DEFAULT);
 static LC_RPM: AtomicU32 = AtomicU32::new(LC_RPM_DEFAULT);
 static TCR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LC_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LC_OK: AtomicBool = AtomicBool::new(false);
-
-/// The player's driven wheels (physics wheel objects, the wheel info's +0x1188) as the last scan
-/// saw them, and the share of drive force TCR leaves (1.0: none). Published by the fast tick for
-/// the ABS hook, which clamps the drive force of these wheels inside the game's wheel update.
-static TCR_WHEELS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-static TCR_FACTOR_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
-
-/// The share of drive force TCR leaves now (1.0: none): read by the ABS hook on the physics thread.
-pub(super) fn tcr_factor() -> f32 {
-    f32::from_bits(TCR_FACTOR_BITS.load(Ordering::Relaxed))
-}
-
-/// Whether `wheel` (a physics wheel object) is one of the player's driven wheels.
-pub(super) fn is_tcr_wheel(wheel: u64) -> bool {
-    TCR_WHEELS.iter().any(|w| w.load(Ordering::Relaxed) == wheel)
-}
 
 /// The player's car as the idle look last saw it: (entity, vehicle object).
 static CAR: Mutex<Option<(Entity, u64)>> = Mutex::new(None);
@@ -151,6 +139,14 @@ pub fn lc_enabled() -> bool {
 
 pub fn set_lc_enabled(on: bool) {
     LC_ENABLED.store(on, Ordering::Relaxed);
+}
+
+pub fn abs_enabled() -> bool {
+    ABS_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn set_abs_enabled(on: bool) {
+    ABS_ENABLED.store(on, Ordering::Relaxed);
 }
 
 pub fn lc_rpm_percent() -> u32 {
@@ -312,6 +308,8 @@ struct State {
     base_power: f32,
     /// Power increase written by us: (vehicle, value written). The game applies 1 + value.
     power_written: Option<(Entity, f32)>,
+    /// The car whose wheels' ABS gate bit we cleared (vehicle id), so leaving it can put ABS back.
+    abs_car: Option<u32>,
     lc_state: LcState,
     lc_until: Option<Instant>,
     lc_cooldown: Option<Instant>,
@@ -327,6 +325,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     tcr_active: false,
     base_power: 1.0,
     power_written: None,
+    abs_car: None,
     lc_state: LcState::Idle,
     lc_until: None,
     lc_cooldown: None,
@@ -480,8 +479,7 @@ fn control_component(id: u32) -> Option<u64> {
     (r > 0x10000).then_some(r)
 }
 
-/// The worst slip of the driven wheels, from the game's own per-wheel slip getter. Also publishes
-/// the driven wheels' physics objects for the ABS hook's drive clamp.
+/// The worst slip of the driven wheels, from the game's own per-wheel slip getter.
 fn driven_slip(ptr: u64) -> Option<f32> {
     let id: u32 = read(ptr + 0x9c)?;
     let wc = super::handling::wheel_comp(id)?;
@@ -492,28 +490,43 @@ fn driven_slip(ptr: u64) -> Option<f32> {
     }
     let mut worst = 0.0f32;
     let mut found = false;
-    let mut k = 0;
     for i in 0..n as u64 {
         let Some(w) = read::<u64>(arr + i * 8).filter(|&w| w > 0x10000) else { continue };
         let flags: u64 = read(w + 0x1198).unwrap_or(0);
         if flags & 0x10 == 0 {
             continue;
         }
-        if k < TCR_WHEELS.len()
-            && let Some(phys) = read::<u64>(w + 0x1188).filter(|&p| p > 0x10000)
-        {
-            TCR_WHEELS[k].store(phys, Ordering::Relaxed);
-            k += 1;
-        }
         if let Some(s) = super::smoke::slip(w) {
             found = true;
             worst = worst.max(s);
         }
     }
-    for j in k..TCR_WHEELS.len() {
-        TCR_WHEELS[j].store(0, Ordering::Relaxed);
-    }
     found.then_some(worst)
+}
+
+/// Sets or clears the ABS gate bit (`WHEEL_ABS_BIT` in each wheel info's flag word) on every wheel
+/// of the car `id`. The wheel update checks that bit every frame (0x5192470: `and r13d, 0x100000`):
+/// while it is clear the ABS state machine is not called at all, the ABS state is reset and the
+/// brake force passes through unclamped. Returns whether the car's wheels were found.
+fn apply_abs(id: u32, on: bool) -> bool {
+    let Some(wc) = super::handling::wheel_comp(id) else { return false };
+    let n: i32 = read(wc + 0x94).unwrap_or(0);
+    let arr: u64 = read(wc + 0x98).unwrap_or(0);
+    if !(1..=10).contains(&n) || arr < 0x10000 {
+        return false;
+    }
+    let mut found = false;
+    for i in 0..n as u64 {
+        let Some(w) = read::<u64>(arr + i * 8).filter(|&w| w > 0x10000) else { continue };
+        found = true;
+        let Some(flags) = read::<u64>(w + WHEEL_FLAGS) else { continue };
+        let want = if on { flags | WHEEL_ABS_BIT } else { flags & !WHEEL_ABS_BIT };
+        if want != flags {
+            // SAFETY: the wheel info's flag word was just read at this address.
+            unsafe { ((w + WHEEL_FLAGS) as *mut u64).write_unaligned(want) };
+        }
+    }
+    found
 }
 
 /// Puts the engine power back to the menu's tune (1.0 stock) before letting go of the car: the
@@ -529,6 +542,10 @@ fn restore_power(st: &mut State) {
 
 fn reset(st: &mut State) {
     restore_power(st);
+    // ABS switched off by us: put the gate bit back on the car we are leaving.
+    if let Some(id) = st.abs_car.take() {
+        apply_abs(id, true);
+    }
     st.car = None;
     st.control = None;
     st.control_id = 0;
@@ -542,10 +559,6 @@ fn reset(st: &mut State) {
     st.logged_slip = false;
     TCR_ACTIVE.store(false, Ordering::Relaxed);
     LC_ACTIVE.store(false, Ordering::Relaxed);
-    TCR_FACTOR_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
-    for w in TCR_WHEELS.iter() {
-        w.store(0, Ordering::Relaxed);
-    }
 }
 
 /// Writes the engine power factor (1.0 stock) through SET_VEHICLE_CHEAT_POWER_INCREASE as an
@@ -579,7 +592,7 @@ pub(super) fn fast_tick() {
     let car = *CAR.lock().unwrap_or_else(|e| e.into_inner());
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some((veh, ptr)) = car else {
-        if st.car.is_some() || st.power_written.is_some() || st.tcr_active || st.lc_state != LcState::Idle {
+        if st.car.is_some() || st.power_written.is_some() || st.abs_car.is_some() || st.tcr_active || st.lc_state != LcState::Idle {
             reset(&mut st);
         }
         return;
@@ -593,6 +606,15 @@ pub(super) fn fast_tick() {
 
     let id: u32 = read(ptr + 0x9c).unwrap_or(0);
     let has_wheels = id != 0 && super::handling::wheel_comp(id).is_some();
+    // ABS switch: the game only calls the ABS state machine while the wheels' ABS gate bit is set,
+    // so the switch clears that bit on the player's car (and puts it back when on). Done every
+    // tick: the game re-derives the bit whenever the wheels are set up again.
+    if has_wheels {
+        let on = abs_enabled();
+        if apply_abs(id, on) {
+            st.abs_car = if on { None } else { Some(id) };
+        }
+    }
     if st.control.is_none() && LC_OK.load(Ordering::Relaxed) && id != 0 && st.control_id != id {
         st.control_id = id;
         st.control = control_component(id);
@@ -714,26 +736,17 @@ pub(super) fn fast_tick() {
         st.tcr_active = tcr_active;
     }
     TCR_ACTIVE.store(tcr_active, Ordering::Relaxed);
-    // Actuators. `cut` (0..1) is the share of drive the controller takes off; it is split between
-    // the two places that hold it so that with both working the drive left is exactly 1 - cut:
-    // the throttle override (the one that bites here) carries most of it, the drive clamp the
-    // rest. Applying the whole cut at both would compound to (1 - cut)^2 and make the TC power
-    // cut setting bite far harder than it reads; leaving the clamp out would lose it if it is
-    // the one that bites on another build.
+    // Actuator: the throttle override only. `cut` (0..1) is the share of throttle (drive) the
+    // controller takes off, so the throttle target is `base x (1 - cut)`. The control component's
+    // short-lived gas input outranks the player's own throttle while it lasts, so writing the cut
+    // throttle every tick holds the engine back. The target is scaled from the physical input
+    // when there is one (the game reports the injected value back through the control input, and
+    // scaling that would wind the throttle to nothing).
     let leave = (1.0 - st.tc.cut).clamp(0.0, 1.0);
-    let throttle_leave = leave.powf(0.75);
-    let clamp_leave = leave.powf(0.25);
-    // Drive-force clamp: the share of drive force left, read by the ABS hook in the game's wheel
-    // update (physics level, applied every frame on the driven wheels' physics objects).
-    TCR_FACTOR_BITS.store(clamp_leave.to_bits(), Ordering::Relaxed);
-    // Throttle override: the control component's short-lived gas input outranks the player's own
-    // throttle while it lasts, so writing the cut throttle every tick holds the engine back. The
-    // target is scaled from the physical input when there is one (the game reports the injected
-    // value back through the control input, and scaling that would wind the throttle to nothing).
     if tcr_active {
         if let Some(control) = st.control {
             let base = if gas_raw >= 0.05 { gas_raw } else { throttle };
-            let target = (base * throttle_leave).clamp(0.0, 1.0);
+            let target = (base * leave).clamp(0.0, 1.0);
             pedal(control, PEDAL_GAS, target, 55);
         }
     }
@@ -751,8 +764,6 @@ pub(super) fn fast_tick() {
             tracing::info!(
                 cut = st.tc.cut,
                 leave,
-                throttle_leave,
-                clamp_leave,
                 slip = ?slip,
                 slip_filtered = st.tc.slip,
                 integ = st.tc.integ,

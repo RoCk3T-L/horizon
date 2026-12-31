@@ -38,7 +38,9 @@ pub fn take_look_cost() -> (u64, u64, u64) {
 enum Group {
     General,
     Speedometer,
-    Assists,
+    Abs,
+    Tcr,
+    Lc,
     DriveGrip,
     TireGrip,
     Width,
@@ -76,6 +78,8 @@ enum Row {
     SpeedoOffsetX,
     SpeedoOffsetY,
     SpeedoSize,
+    AbsEnabled,
+    AbsBias,
     TcrEnabled,
     TcrSlip,
     TcrCut,
@@ -180,7 +184,6 @@ fn rows() -> Vec<(Row, Option<&'static str>)> {
         (Row::Group(Group::General), Some("BRAKES")),
         (Row::Handling(H::Brake), None),
         (Row::Handling(H::BrakeBias), None),
-        (Row::Handling(H::AbsBias), None),
         (Row::Handling(H::Handbrake), None),
         (Row::Group(Group::General), Some("PRESETS")),
         (Row::PresetsOpen, None),
@@ -192,10 +195,14 @@ fn rows() -> Vec<(Row, Option<&'static str>)> {
         (Row::SpeedoOffsetX, None),
         (Row::SpeedoOffsetY, None),
         (Row::SpeedoSize, None),
-        (Row::Group(Group::Assists), None),
+        (Row::Group(Group::Abs), None),
+        (Row::AbsEnabled, None),
+        (Row::AbsBias, None),
+        (Row::Group(Group::Tcr), None),
         (Row::TcrEnabled, None),
         (Row::TcrSlip, None),
         (Row::TcrCut, None),
+        (Row::Group(Group::Lc), None),
         (Row::LcEnabled, None),
         (Row::LcRpm, None),
     ]);
@@ -211,7 +218,9 @@ fn group_name(g: Group) -> &'static str {
     match g {
         Group::General => t.group_general,
         Group::Speedometer => t.group_speedometer,
-        Group::Assists => t.group_assists,
+        Group::Abs => t.row_abs,
+        Group::Tcr => t.row_tcr,
+        Group::Lc => t.row_lc,
         Group::DriveGrip => t.h_drive_grip,
         Group::TireGrip => t.group_grip,
         Group::Width => t.w_width,
@@ -734,6 +743,14 @@ fn act_on(m: &mut Menu, act: u32) {
         crate::horizon_tune::step_speedo_size(act & RIGHT != 0);
         return;
     }
+    if row == Some(Row::AbsEnabled) && act & (LEFT | RIGHT) != 0 {
+        crate::horizon_tune::set_abs_enabled(act & RIGHT != 0);
+        return;
+    }
+    if row == Some(Row::AbsBias) && act & (LEFT | RIGHT) != 0 {
+        crate::horizon_tune::step_abs_bias(act & RIGHT != 0);
+        return;
+    }
     if row == Some(Row::TcrEnabled) && act & (LEFT | RIGHT) != 0 {
         crate::horizon_tune::set_tcr_enabled(act & RIGHT != 0);
         return;
@@ -980,7 +997,12 @@ fn row_of(i: usize, setup: &crate::horizon_tune::Setup) -> (String, Right) {
                 ),
             )
         }
-        Row::TcrEnabled => (t.row_tcr.to_owned(), Right::Switch(crate::bench_route::assists::tcr_enabled())),
+        Row::AbsEnabled => (t.row_enable.to_owned(), Right::Switch(crate::bench_route::assists::abs_enabled())),
+        Row::AbsBias => {
+            let (text, changed, share) = tune::abs_bias_text();
+            (t.h_abs_bias.to_owned(), Right::Tune(text, changed, share))
+        }
+        Row::TcrEnabled => (t.row_enable.to_owned(), Right::Switch(crate::bench_route::assists::tcr_enabled())),
         Row::TcrSlip => {
             use crate::bench_route::assists as a;
             let pct = a::tcr_slip_percent();
@@ -1005,7 +1027,7 @@ fn row_of(i: usize, setup: &crate::horizon_tune::Setup) -> (String, Right) {
                 ),
             )
         }
-        Row::LcEnabled => (t.row_lc.to_owned(), Right::Switch(crate::bench_route::assists::lc_enabled())),
+        Row::LcEnabled => (t.row_enable.to_owned(), Right::Switch(crate::bench_route::assists::lc_enabled())),
         Row::LcRpm => {
             use crate::bench_route::assists as a;
             let pct = a::lc_rpm_percent();
@@ -1261,7 +1283,7 @@ fn look(m: &Menu) {
         crate::chart::draw(
             &mut out,
             820.0,
-            560.0,
+            400.0,
             440.0,
             360.0,
             &setup,
@@ -1269,6 +1291,17 @@ fn look(m: &Menu) {
             top_mph,
             highlight,
             t.group_gears,
+            t.na,
+        );
+        crate::chart::draw_power(
+            &mut out,
+            1276.0,
+            400.0,
+            440.0,
+            360.0,
+            crate::bench_route::handling::stock(),
+            crate::horizon_tune::power_scale(&setup),
+            t.group_power,
             t.na,
         );
     }
@@ -1370,7 +1403,8 @@ fn look(m: &Menu) {
                 | Row::Speedometer
                 | Row::SpeedoOffsetX
                 | Row::SpeedoOffsetY
-                | Row::SpeedoSize,
+                | Row::SpeedoSize
+                | Row::AbsBias,
             )
         );
     let enter = if m.sounds {
@@ -1391,7 +1425,8 @@ fn look(m: &Menu) {
                 | Row::Speedometer
                 | Row::SpeedoOffsetX
                 | Row::SpeedoOffsetY
-                | Row::SpeedoSize,
+                | Row::SpeedoSize
+                | Row::AbsBias,
             ) => "",
             _ => t.act_select,
         }
