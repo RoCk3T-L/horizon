@@ -1404,7 +1404,13 @@ fn look(m: &Menu) {
                 | Row::SpeedoOffsetX
                 | Row::SpeedoOffsetY
                 | Row::SpeedoSize
-                | Row::AbsBias,
+                | Row::AbsEnabled
+                | Row::AbsBias
+                | Row::TcrEnabled
+                | Row::TcrSlip
+                | Row::TcrCut
+                | Row::LcEnabled
+                | Row::LcRpm,
             )
         );
     let enter = if m.sounds {
@@ -1426,7 +1432,13 @@ fn look(m: &Menu) {
                 | Row::SpeedoOffsetX
                 | Row::SpeedoOffsetY
                 | Row::SpeedoSize
-                | Row::AbsBias,
+                | Row::AbsEnabled
+                | Row::AbsBias
+                | Row::TcrEnabled
+                | Row::TcrSlip
+                | Row::TcrCut
+                | Row::LcEnabled
+                | Row::LcRpm,
             ) => "",
             _ => t.act_select,
         }

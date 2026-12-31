@@ -8,7 +8,7 @@ Vehicle tuning menu for GTA VI, shipped as a standalone ASI plugin.
 
 Press **F4** in game to open the tuning screen and adjust the car you are driving — power, top speed, handling, stance and engine sound — live, with tunes saved per car model. The key is configurable: set `HORIZON_MENU_KEY` to use another one.
 
-The last section, **Settings**, switches the interface language while the game runs (English, Simplified Chinese, Russian, German, French, Spanish, Brazilian Portuguese), and holds the **Speedometer** group: style (Analogue / Digital / Off), horizontal and vertical offset, and size. Picks are kept in the tunes file for the next start.
+The last section, **Settings**, switches the interface language while the game runs (English, Simplified Chinese, Russian, German, French, Spanish, Brazilian Portuguese), and holds the **Speedometer** group: style (Analogue / Digital / Off), horizontal and vertical offset, and size. It also holds the driver assists, each in a group of its own: **ABS** (switch and front braking share), **Traction control** (slip limit and power cut) and **Launch control** (target RPM). Traction control and launch control start off; ABS is the game's own and starts on. The interface, speedometer and assists are global and kept in `settings.txt` for the next start; tunes stay per car model in `tunes.txt`.
 
 > **Supported build**: GTA VI 1.0.2.1 (Xbox Series X|S).
 > Every native the menu calls is located by its offset in that build and verified before use; other builds will not work.
@@ -23,11 +23,14 @@ The last section, **Settings**, switches the interface language while the game r
 | Engine sound | Swap in another car's engine sound, or keep your own |
 | Car volume | Loudness of the car |
 | Handling | Handling feel |
-| Wheels | Rims and wheels |
+| Wheels | Camber, track width and tire width |
 | Stance | Ride height and stance |
+| Driver assists | ABS switch and front bias, traction control (slip limit, power cut), launch control (target RPM) |
 | Saved tunes | Kept per car model: a change is written to disk and restored when you get into that car again |
+| Named presets | Save, load and overwrite tune snapshots per car model |
 | Reset to stock | Restore the stock setup, after a confirmation |
-| Speedometer | Analogue / Digital HUD; movable, resizable, and lifts above the game's own bottom-right UI; stays visible in races above the lap, place and time |
+| Charts | Gear-ratio chart and torque / power chart beside the tune |
+| Speedometer | Analogue / Digital HUD; movable, resizable, and lifts above the game's own bottom-right UI; stays visible in races above the lap, place and time; shows ABS, LC and TCR badges |
 
 ## Install
 
@@ -77,7 +80,7 @@ The output is `target/release/horizon.dll`; rename it to `Horizon.asi` and drop 
 |---|---|
 | `HORIZON_MENU_KEY` | The key that opens the menu, `F4` by default. Accepts `F1`–`F24`, `INS`, `DEL`, `HOME`, `END`, `PGUP`, `PGDN`, `TAB`, `SPACE`, a letter or a digit, or a raw virtual-key code such as `0x73`. Read at start-up |
 | `HORIZON_LANG` | The interface language: `en`, `zh-CN`, `ru`, `de`, `fr`, `es`, `pt-BR`. Overrides the pick kept by the Settings section; without either, the system's UI language is used when it is one of these, else English |
-| `LARP_DATA_DIR` | Set by the host layer (VODKA): saved tunes live in `<dir>\horizon\tunes.txt`. Without it, `%LOCALAPPDATA%\horizon\tunes.txt` |
+| `LARP_DATA_DIR` | Set by the host layer (VODKA): saved files live in `<dir>\horizon\` — `tunes.txt` (one line per car model), `presets.txt` (named presets) and `settings.txt` (language, speedometer, driver assists). Without it, `%LOCALAPPDATA%\horizon\` |
 | `HORIZON_VEH_MENU=0` | Turns the tuning menu off |
 | `HORIZON_NO_OVERLAY=1` | Skips drawing the menu over the frame, leaving the rest of the mod running (for telling a stutter of the draw apart from the rest) |
 
@@ -102,7 +105,8 @@ Written for this plugin:
 - `title` — finds the game image in-process instead of being handed it by the loader
 - `input` — a low-level keyboard hook in place of the layer's gameinput hook
 - `overlay` — draws over the layer's swap chain
-- `speedo` — the speedometer HUD (Analogue and Digital layouts, style inspired by the Forza Horizon games)
+- `speedo` — the speedometer HUD (Analogue and Digital layouts, style inspired by the Forza Horizon games, with the ABS / LC / TCR assist badges)
+- `assists` and `abs_probe` — traction control, launch control and the ABS switch, plus the ABS probe behind the HUD's ABS badge
 
 REDLINE in turn builds on earlier community work; our thanks to its authors as well:
 

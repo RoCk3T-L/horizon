@@ -143,21 +143,29 @@ fn load() -> State {
         settings_dirty_at: None,
     };
     let mut migrated_settings = false;
+    let mut legacy_tunes = false;
     if let Some(text) = settings_path().and_then(|p| std::fs::read_to_string(p).ok()) {
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
             parse_setting_line(line, false);
         }
     } else if let Some(text) = path().and_then(|p| std::fs::read_to_string(p).ok()) {
         // First run of the split files: the global settings still sit at the head of tunes.txt.
+        legacy_tunes = true;
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
             if parse_setting_line(line, true) {
                 migrated_settings = true;
             }
         }
     }
+    let mut legacy_abs: Vec<f32> = Vec::new();
     if let Some(text) = path().and_then(|p| std::fs::read_to_string(p).ok()) {
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
             if let Some(rest) = line.strip_prefix("car ") {
+                if legacy_tunes && let Some(v) = legacy_abs_bias(rest) {
+                    // v1.1.x kept the ABS bias per car; it is one global setting now, so the value
+                    // most saved cars shared is folded into it below.
+                    legacy_abs.push(v);
+                }
                 let mut parts = rest.split_whitespace();
                 let Some(model) = parts.next().and_then(parse_model) else { continue };
                 let setup = parse_setup(&mut parts);
@@ -165,11 +173,17 @@ fn load() -> State {
             }
         }
     }
+    if legacy_tunes && abs_bias().is_none() && !legacy_abs.is_empty() {
+        store_abs_bias(Some(legacy_abs_bias_value(&legacy_abs)));
+        migrated_settings = true;
+    }
     load_presets(&mut st);
     if migrated_settings {
-        // Rewrite tunes.txt without the old global lines, and keep the settings in their own file.
-        write(&st);
-        write_settings();
+        // Keep the settings in their own file first: tunes.txt only drops the old lines once the
+        // settings are safely written, so a failed write does not lose them.
+        if write_settings() {
+            write(&st);
+        }
     }
     tracing::info!(
         cars = st.saved.len(),
@@ -247,6 +261,30 @@ fn parse_setting_line(line: &str, legacy_tunes: bool) -> bool {
         return false;
     }
     true
+}
+
+/// The `absb=` value on one old `car` line of tunes.txt (v1.1.x kept the ABS bias per car).
+fn legacy_abs_bias(rest: &str) -> Option<f32> {
+    rest.split_whitespace().find_map(|kv| {
+        kv.strip_prefix("absb=")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|x| x.is_finite())
+            .map(|x| x.clamp(0.0, 1.0))
+    })
+}
+
+/// The value to fold the old per-car ABS biases into: the one most saved cars shared (the first on a tie).
+fn legacy_abs_bias_value(values: &[f32]) -> f32 {
+    let mut best = values[0];
+    let mut best_n = 0usize;
+    for &v in values {
+        let n = values.iter().filter(|&&x| (x - v).abs() < 1e-3).count();
+        if n > best_n {
+            best = v;
+            best_n = n;
+        }
+    }
+    best
 }
 
 fn store_abs_bias(v: Option<f32>) {
@@ -499,9 +537,10 @@ fn write(st: &State) {
     }
 }
 
-/// Writes the global settings (interface, speedometer, driver assists), shared by every car.
-fn write_settings() {
-    let Some(path) = settings_path() else { return };
+/// Writes the global settings (interface, speedometer, driver assists), shared by every car; true
+/// when the file was written.
+fn write_settings() -> bool {
+    let Some(path) = settings_path() else { return false };
     let mut out = String::from(
         "# HORIZON settings v1: interface, speedometer and driver assists (shared by every car)\n",
     );
@@ -528,7 +567,9 @@ fn write_settings() {
     }
     if let Err(e) = std::fs::write(&path, out) {
         tracing::warn!(error = %e, "horizon: settings not written");
+        return false;
     }
+    true
 }
 
 /// The fields of a tune, shared by `tunes.txt`'s `car` lines and `presets.txt`'s `preset` lines.
@@ -636,8 +677,9 @@ fn setup_fields_with(s: &Setup, with_volume: bool) -> String {
             extra += &format!(" stance{i}={item:#010x}");
         }
     }
-    let mult = if s.hp.is_none() { format!(" mult={:.2}", s.mult) } else { String::new() };
-    format!("hp={hp}{mult} top={}{extra}", s.top_add)
+    // The multiplier is always saved, also beside an hp target: with the stock horsepower unreadable
+    // on a later launch it is the fallback the tune keeps (see `push`).
+    format!("hp={hp} mult={:.2} top={}{extra}", s.mult, s.top_add)
 }
 
 fn round_to(v: f32, scale: f32) -> f32 {
@@ -653,7 +695,9 @@ fn round_opt(v: Option<f32>, scale: f32) -> Option<f32> {
 fn canonical(s: &Setup) -> Setup {
     let mut c = *s;
     c.hp = round_opt(c.hp, 1.0);
-    c.mult = round_to(c.mult, 100.0);
+    // With an hp target the multiplier is worked out from the car's stock horsepower; the saved
+    // `mult` is only the fallback for a car whose stock is unreadable, so it is not compared.
+    c.mult = if c.hp.is_some() { 1.0 } else { round_to(c.mult, 100.0) };
     c.volume = round_to(c.volume, 1.0);
     let h = &mut c.h;
     for v in [
@@ -968,11 +1012,18 @@ pub fn power_scale(s: &Setup) -> f32 {
 /// Tells the game what the setup asks for, and only that: every step of a slider used to re-apply the whole
 /// tune (stance and wheels included, which take the game's locks), which is what made a held slider stutter.
 fn push(st: &mut State) {
-    let s = st.setup;
+    let mut s = st.setup;
+    let power = multiplier(&s);
+    if s.hp.is_some() && kept_hp().is_some() {
+        // Keep the multiplier the hp target works out to: it is saved with the tune as the fallback
+        // for a car whose stock horsepower cannot be read on a later launch.
+        s.mult = round_to(power, 100.0);
+        st.setup.mult = s.mult;
+    }
     let fresh = st.pushed.is_none();
     let was = st.pushed.unwrap_or(STOCK);
     if fresh || s.hp != was.hp || s.mult != was.mult || s.top_add != was.top_add {
-        game::set_tune(game::Tune { power: multiplier(&s), top_speed_add: s.top_add as f32 * 0.447_04 });
+        game::set_tune(game::Tune { power, top_speed_add: s.top_add as f32 * 0.447_04 });
     }
     let mut h = s.h;
     h.abs_bias = abs_bias();
@@ -1931,6 +1982,8 @@ mod tests {
     fn a_setup_round_trips_through_the_saved_fields() {
         let mut s = STOCK;
         s.hp = Some(450.0);
+        // With an hp target the multiplier is the fallback for a car whose stock is unreadable.
+        s.mult = 1.25;
         s.top_add = 20;
         s.h.grip_front = 1.15;
         s.h.grip_rear = 0.85;
@@ -1951,7 +2004,7 @@ mod tests {
         s.cam = 2;
         s.stance[7] = Some(0x5dab_d1fe);
         let line = setup_fields(&s);
-        assert!(!line.contains("mult="), "the multiplier is only saved when there is no hp target");
+        assert!(line.contains("mult=1.25"), "the multiplier is saved beside an hp target as the fallback");
         let parsed = parse_setup(&mut line.split_whitespace());
         assert_eq!(parsed, s);
         // Without a stock horsepower reading the multiplier is what is saved.
@@ -1960,6 +2013,31 @@ mod tests {
         let line = setup_fields(&m);
         assert!(line.contains("mult=1.25"));
         assert_eq!(parse_setup(&mut line.split_whitespace()), m);
+    }
+
+    #[test]
+    fn the_fallback_multiplier_is_not_compared_with_an_hp_target() {
+        let mut a = STOCK;
+        a.hp = Some(450.0);
+        a.mult = 1.25;
+        let mut b = a;
+        b.mult = 1.0;
+        assert_eq!(canonical_preset(&a), canonical_preset(&b));
+        assert_eq!(canonical_preset(&a).mult, 1.0);
+        let mut c = STOCK;
+        c.mult = 1.25;
+        assert_eq!(canonical_preset(&c).mult, 1.25);
+    }
+
+    #[test]
+    fn the_old_per_car_abs_bias_folds_into_one_global_value() {
+        let line = "0x0000000000000001 hp=450 mult=1.25 absb=0.600 top=0";
+        assert_eq!(legacy_abs_bias(line), Some(0.6));
+        assert_eq!(legacy_abs_bias("0x0000000000000001 hp=450"), None);
+        assert_eq!(legacy_abs_bias("0x1 hp=450 absb=abc"), None);
+        assert_eq!(legacy_abs_bias("0x1 absb=2.5"), Some(1.0));
+        assert!((legacy_abs_bias_value(&[0.6, 0.4, 0.6]) - 0.6).abs() < 1e-6);
+        assert!((legacy_abs_bias_value(&[0.3, 0.7]) - 0.3).abs() < 1e-6);
     }
 
     #[test]

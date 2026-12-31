@@ -1,4 +1,4 @@
-//! ABS probe (debug only): locates and samples the game's per-wheel ABS modulator.
+//! ABS probe: locates and samples the game's per-wheel ABS modulator for the HUD's ABS badge.
 //!
 //! Build 1.0.2.1, from the wheel update at 0x5192470:
 //! - the physics wheel object (wheel info +0x1188) has an ABS state machine at +0x60 (int, 0 = off,
@@ -9,8 +9,14 @@
 //!
 //! The probe hooks 0x2c57a0 (to see every modulator call and its result) and samples the wheel
 //! objects from the script tick (20 Hz) so the per-wheel state, limit and physical wheel readings
-//! can be compared against what the game actually does under braking.
+//! can be compared against what the game actually does under braking. The hook is installed at
+//! start-up once its bytes are checked; when they do not match it is skipped and the badge simply
+//! stays unlit. Sampling is switched on only while the speedometer is on (the badge is the only
+//! reader): the hook is always there, so turning the HUD on mid-session lights the badge right
+//! away, and while the HUD is off the hook only forwards the call. The formatted readout and log
+//! lines are built only under the debug build or when a log subscriber is listening.
 
+#[cfg(feature = "debug")]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -133,6 +139,10 @@ static LAST_SUMMARY_MS: AtomicI64 = AtomicI64::new(i64::MIN);
 static LAST_CAR_PTR: AtomicU64 = AtomicU64::new(0);
 static DOT_BITS: AtomicU32 = AtomicU32::new(0);
 static PROBE_VISIBLE: AtomicBool = AtomicBool::new(false);
+/// Whether the probe samples at all: on while the speedometer is on, off while it is off (the hook
+/// stays installed either way).
+static SAMPLING: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "debug")]
 static HUD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// The single indicator dot: lit while the native ABS is actually limiting brake force.
@@ -202,6 +212,10 @@ unsafe extern "system" fn abs_hook(wheel: u64, a: f32, b: f32, c: f32, d: f32, e
     };
     orig(wheel, a, b, c, d, e);
 
+    // The HUD is off: forward the call and nothing else.
+    if !SAMPLING.load(Ordering::Relaxed) {
+        return;
+    }
     HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
     let Some(slot) = slot_for(wheel) else { return };
     let state = rd::<i32>(wheel + P_ABS_STATE)
@@ -372,12 +386,13 @@ pub(super) unsafe fn install_hook(base: usize, size: usize) {
     tracing::info!(rva = %format!("{ABS_UPDATE:#x}"), "horizon abs: probe hook installed");
 }
 
+#[cfg(feature = "debug")]
 fn set_hud(lines: Vec<String>) {
     *HUD.lock().unwrap_or_else(|e| e.into_inner()) = lines;
 }
 
 /// The probe's HUD lines for the top-right debug readout.
-#[allow(dead_code)]
+#[cfg(feature = "debug")]
 pub fn hud_lines() -> Vec<String> {
     HUD.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
@@ -400,12 +415,19 @@ pub fn dots() -> (bool, u32) {
 
 /// One script-tick sample (20 Hz): reads the wheel objects and the ABS state, updates the HUD and logs.
 pub(super) fn tick(ptr: Option<u64>) {
-    let Some(ptr) = ptr else {
+    // Sampling runs only while the speedometer is on and the player is in a car; the hook stays
+    // installed, so turning the HUD on mid-session starts the badge right away, and turning it off
+    // (or leaving the car) drops the sampling work to one atomic load per call.
+    let wanted = crate::speedo::style() != crate::speedo::Style::Off;
+    let sampling = wanted && ptr.is_some() && HOOKED.load(Ordering::Relaxed);
+    SAMPLING.store(sampling, Ordering::Relaxed);
+    let Some(ptr) = ptr.filter(|_| sampling) else {
         for s in SLOTS.iter() {
             if s.ptr.load(Ordering::Relaxed) != 0 {
                 s.reset();
             }
         }
+        #[cfg(feature = "debug")]
         set_hud(Vec::new());
         LAST_ACTIVE.store(false, Ordering::Relaxed);
         LAST_CAR_PTR.store(0, Ordering::Relaxed);
@@ -414,10 +436,16 @@ pub(super) fn tick(ptr: Option<u64>) {
         return;
     };
 
+    // The readout strings and log lines are built only for the debug build's readout or a log
+    // subscriber; a plain release build does the two readings the badge needs (`state`, `v68`).
+    let log = tracing::enabled!(tracing::Level::INFO);
+    let readout = cfg!(feature = "debug") || log;
     let id = rd::<u32>(ptr + 0x9c);
     let wc = id.and_then(super::handling::wheel_comp);
     let mut current = [0u64; MAX_WHEELS];
     let mut cur_n = 0usize;
+    let mut any_wheel = false;
+    #[cfg(feature = "debug")]
     let mut active_parts: Vec<String> = Vec::new();
     let mut details: Vec<String> = Vec::new();
     let mut active_any = false;
@@ -428,48 +456,30 @@ pub(super) fn tick(ptr: Option<u64>) {
         if arr > 0x10000 {
             for i in 0..n as u64 {
                 let Some(info) = rd::<u64>(arr + i * 8).filter(|&w| w > 0x10000) else { continue };
-                let bone = rd::<i16>(info + W_BONE).unwrap_or(-1) as i32;
-                let radius = rd::<f32>(info + W_RADIUS).unwrap_or(0.0);
-                let flags = rd::<u64>(info + W_FLAGS).unwrap_or(0);
-                let flag1193 = rd::<u32>(info + W_FLAG1193).unwrap_or(0) & 0xff;
                 let p = rd::<u64>(info + W_PHYS).filter(|&p| p > 0x10000).unwrap_or(0);
-                let label = wheel_label(bone, i as usize);
                 if p == 0 {
-                    details.push(format!(
-                        "{label}@info={info:#x}:p=none fl={flags:#x} f1193={flag1193:#x}"
-                    ));
+                    if readout {
+                        let bone = rd::<i16>(info + W_BONE).unwrap_or(-1) as i32;
+                        let flags = rd::<u64>(info + W_FLAGS).unwrap_or(0);
+                        let flag1193 = rd::<u32>(info + W_FLAG1193).unwrap_or(0) & 0xff;
+                        let label = wheel_label(bone, i as usize);
+                        details.push(format!(
+                            "{label}@info={info:#x}:p=none fl={flags:#x} f1193={flag1193:#x}"
+                        ));
+                    }
                     continue;
                 }
+                any_wheel = true;
                 current[cur_n] = p;
                 cur_n += 1;
                 let Some(slot) = slot_for(p) else { continue };
-                slot.bone.store(bone, Ordering::Relaxed);
-                slot.radius.store(radius.to_bits(), Ordering::Relaxed);
-                slot.flags.store(flags, Ordering::Relaxed);
-                slot.flag1193.store(flag1193, Ordering::Relaxed);
-
                 let state = rd::<i32>(p + P_ABS_STATE)
                     .filter(|s| (0..=4).contains(s))
                     .unwrap_or(0);
-                let v64 = rd::<f32>(p + P_ABS_64).unwrap_or(f32::NAN);
                 let v68 = rd::<f32>(p + P_ABS_68).unwrap_or(f32::NAN);
-                let v6c = rd::<f32>(p + P_ABS_6C).unwrap_or(f32::NAN);
-                let omega = rd::<f32>(p + P_OMEGA).unwrap_or(f32::NAN);
-                let drive = rd::<f32>(p + P_DRIVE).unwrap_or(f32::NAN);
-                let brake = rd::<f32>(p + P_BRAKE).unwrap_or(f32::NAN);
                 slot.state.store(state, Ordering::Relaxed);
-                slot.v64.store(v64.to_bits(), Ordering::Relaxed);
                 slot.v68.store(v68.to_bits(), Ordering::Relaxed);
-                slot.v6c.store(v6c.to_bits(), Ordering::Relaxed);
-                slot.omega.store(omega.to_bits(), Ordering::Relaxed);
-                slot.drive.store(drive.to_bits(), Ordering::Relaxed);
-                slot.brake.store(brake.to_bits(), Ordering::Relaxed);
                 slot.last_state.store(state, Ordering::Relaxed);
-                let demand = if state == 0 {
-                    0.0
-                } else {
-                    f32::from_bits(slot.demand.load(Ordering::Relaxed))
-                };
                 // d is the pre-limit brake force 0x5192cc0 receives; 0x68 is the limit the state
                 // machine writes. States 1..3 clamp min(pre-limit, limit), so only 0x68 < d means
                 // the brake force is really being cut. State 3 otherwise holds 0x68 = d (no cut)
@@ -479,10 +489,6 @@ pub(super) fn tick(ptr: Option<u64>) {
                 } else {
                     f32::from_bits(slot.arg_d.load(Ordering::Relaxed))
                 };
-                let lin = omega * radius;
-                // The only ABS-active rule kept: states 1..3 clamp min(pre-limit, limit), so
-                // 0x68 < pre means 0x5192cc0 really cuts the brake force. State 3 holding
-                // 0x68 == pre during coasting does not count.
                 let clamp = (1..=3).contains(&state)
                     && pre.is_finite()
                     && pre > 0.0
@@ -490,24 +496,55 @@ pub(super) fn tick(ptr: Option<u64>) {
                     && v68 < pre * 0.98;
                 if clamp {
                     active_any = true;
-                    active_parts.push(format!("{label}={state}"));
+                    #[cfg(feature = "debug")]
+                    {
+                        let bone = rd::<i16>(info + W_BONE).unwrap_or(-1) as i32;
+                        active_parts.push(format!("{}={state}", wheel_label(bone, i as usize)));
+                    }
                 }
-                details.push(format!(
-                    "{label}@{p:#x}:st={state} dm={} pre={} clp={clamp} v64={} v68={} v6c={} om={} lin={} drv={} brk={} fl={flags:#x} f1193={flag1193:#x}",
-                    fmt_f(demand),
-                    fmt_f(pre),
-                    fmt_f(v64),
-                    fmt_f(v68),
-                    fmt_f(v6c),
-                    fmt_f(omega),
-                    fmt_f(lin),
-                    fmt_f(drive),
-                    fmt_f(brake),
-                ));
+                if readout {
+                    let bone = rd::<i16>(info + W_BONE).unwrap_or(-1) as i32;
+                    let radius = rd::<f32>(info + W_RADIUS).unwrap_or(0.0);
+                    let flags = rd::<u64>(info + W_FLAGS).unwrap_or(0);
+                    let flag1193 = rd::<u32>(info + W_FLAG1193).unwrap_or(0) & 0xff;
+                    let v64 = rd::<f32>(p + P_ABS_64).unwrap_or(f32::NAN);
+                    let v6c = rd::<f32>(p + P_ABS_6C).unwrap_or(f32::NAN);
+                    let omega = rd::<f32>(p + P_OMEGA).unwrap_or(f32::NAN);
+                    let drive = rd::<f32>(p + P_DRIVE).unwrap_or(f32::NAN);
+                    let brake = rd::<f32>(p + P_BRAKE).unwrap_or(f32::NAN);
+                    slot.bone.store(bone, Ordering::Relaxed);
+                    slot.radius.store(radius.to_bits(), Ordering::Relaxed);
+                    slot.flags.store(flags, Ordering::Relaxed);
+                    slot.flag1193.store(flag1193, Ordering::Relaxed);
+                    slot.v64.store(v64.to_bits(), Ordering::Relaxed);
+                    slot.v6c.store(v6c.to_bits(), Ordering::Relaxed);
+                    slot.omega.store(omega.to_bits(), Ordering::Relaxed);
+                    slot.drive.store(drive.to_bits(), Ordering::Relaxed);
+                    slot.brake.store(brake.to_bits(), Ordering::Relaxed);
+                    let label = wheel_label(bone, i as usize);
+                    let demand = if state == 0 {
+                        0.0
+                    } else {
+                        f32::from_bits(slot.demand.load(Ordering::Relaxed))
+                    };
+                    let lin = omega * radius;
+                    details.push(format!(
+                        "{label}@{p:#x}:st={state} dm={} pre={} clp={clamp} v64={} v68={} v6c={} om={} lin={} drv={} brk={} fl={flags:#x} f1193={flag1193:#x}",
+                        fmt_f(demand),
+                        fmt_f(pre),
+                        fmt_f(v64),
+                        fmt_f(v68),
+                        fmt_f(v6c),
+                        fmt_f(omega),
+                        fmt_f(lin),
+                        fmt_f(drive),
+                        fmt_f(brake),
+                    ));
+                }
             }
         }
     }
-    if details.is_empty() {
+    if readout && details.is_empty() {
         details.push(format!("no wheels: wc={wc:?} id={id:?}"));
     }
 
@@ -519,22 +556,29 @@ pub(super) fn tick(ptr: Option<u64>) {
     }
 
     DOT_BITS.store(u32::from(active_any), Ordering::Relaxed);
-    PROBE_VISIBLE.store(HOOKED.load(Ordering::Relaxed), Ordering::Relaxed);
+    PROBE_VISIBLE.store(true, Ordering::Relaxed);
 
-    let calls = HOOK_CALLS.load(Ordering::Relaxed);
-    let active_calls = HOOK_ACTIVE_CALLS.load(Ordering::Relaxed);
-    let hud = if !HOOKED.load(Ordering::Relaxed) {
-        vec!["ABS: probe not hooked".to_owned()]
-    } else if active_any {
-        vec![format!("ABS: {}", active_parts.join(" "))]
-    } else {
-        vec![format!("ABS: off (hook {calls}, act {active_calls})")]
-    };
-    set_hud(hud);
+    #[cfg(feature = "debug")]
+    {
+        let hud = if active_any {
+            vec![format!("ABS: {}", active_parts.join(" "))]
+        } else {
+            let calls = HOOK_CALLS.load(Ordering::Relaxed);
+            let active_calls = HOOK_ACTIVE_CALLS.load(Ordering::Relaxed);
+            vec![format!("ABS: off (hook {calls}, act {active_calls})")]
+        };
+        set_hud(hud);
+    }
 
+    let was = LAST_ACTIVE.swap(active_any, Ordering::Relaxed);
+    if !readout {
+        LAST_CAR_PTR.store(ptr, Ordering::Relaxed);
+        return;
+    }
     let now = super::since_epoch_ms();
     let speed = super::vehicle_speed().unwrap_or(0.0);
-    let was = LAST_ACTIVE.swap(active_any, Ordering::Relaxed);
+    let calls = HOOK_CALLS.load(Ordering::Relaxed);
+    let active_calls = HOOK_ACTIVE_CALLS.load(Ordering::Relaxed);
     if active_any != was
         || (active_any && now.saturating_sub(LAST_SUMMARY_MS.load(Ordering::Relaxed)) >= 250)
     {
@@ -548,7 +592,7 @@ pub(super) fn tick(ptr: Option<u64>) {
             "horizon abs: probe"
         );
     }
-    if !details.is_empty() && LAST_CAR_PTR.swap(ptr, Ordering::Relaxed) != ptr {
+    if any_wheel && LAST_CAR_PTR.swap(ptr, Ordering::Relaxed) != ptr {
         tracing::info!(
             speed_mps = speed,
             wheels = %details.join(" | "),

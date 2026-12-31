@@ -8,7 +8,7 @@ GTA VI 的载具调校菜单，以独立 ASI 插件形式运行。
 
 游戏中按 **F4** 打开调校界面，实时修改当前驾驶载具的动力、极速、操控、姿态与引擎声音，并按车型保存调校方案。按键可配置：设置 `HORIZON_MENU_KEY` 可换成其他键。
 
-最后一个分区 **设置** 可在游戏运行中切换界面语言（英文、简体中文、俄语、德语、法语、西班牙语、巴西葡语），并提供 **速度表** 分组：样式（模拟 / 数字 / 关闭）、水平与垂直偏移、尺寸。选择会记入调校存档，下次启动沿用。
+最后一个分区 **设置** 可在游戏运行中切换界面语言（英文、简体中文、俄语、德语、法语、西班牙语、巴西葡语），并提供 **速度表** 分组：样式（模拟 / 数字 / 关闭）、水平与垂直偏移、尺寸；以及三个驾驶辅助分组：**ABS**（开关与前轴制动力分配）、**牵引力控制**（打滑阈值与动力削减）、**弹射起步**（目标转速）。牵引力控制与弹射起步默认关闭，ABS 使用游戏自带功能、默认开启。界面语言、速度表与辅助设置是全局的，保存在 `settings.txt`，下次启动沿用；调校仍按车型保存在 `tunes.txt`。
 
 > **适用版本**：GTA VI build 1.0.2.1（Xbox Series X|S）。
 > 菜单调用的原生函数按该 build 的偏移定位并逐项校验，其他版本无法工作。
@@ -23,11 +23,14 @@ GTA VI 的载具调校菜单，以独立 ASI 插件形式运行。
 | Engine sound | 引擎音效，可换装其他车的声音或保留原车 |
 | Car volume | 车辆音量 |
 | Handling | 操控手感 |
-| Wheels | 轮毂与车轮 |
+| Wheels | 轮倾角、轮距与胎宽 |
 | Stance | 车身姿态 |
+| Driver assists | 驾驶辅助：ABS 开关与前轴制动力分配、牵引力控制（打滑阈值、动力削减）、弹射起步（目标转速） |
 | Saved tunes | 按车型自动保留：改动写入磁盘，下次进入同款车时自动恢复 |
+| Named presets | 按车型保存、读取、覆盖命名调校预设 |
 | Reset to stock | 还原原厂设置，执行前先确认 |
-| Speedometer | 模拟 / 数字速度表 HUD；可移动、可缩放，并在游戏自身右下角 UI 出现时自动上抬；竞速模式下保持可见并抬到圈数、名次、时间上方 |
+| Charts | 调校界面旁的齿比图与扭矩 / 功率图 |
+| Speedometer | 模拟 / 数字速度表 HUD；可移动、可缩放，并在游戏自身右下角 UI 出现时自动上抬；竞速模式下保持可见并抬到圈数、名次、时间上方；显示 ABS、LC、TCR 徽标 |
 
 ## 安装
 
@@ -77,7 +80,7 @@ cargo build --release
 |---|---|
 | `HORIZON_MENU_KEY` | 打开菜单的按键，默认 `F4`。接受 `F1`–`F24`、`INS`、`DEL`、`HOME`、`END`、`PGUP`、`PGDN`、`TAB`、`SPACE`、单个字母或数字，或 `0x73` 这类原始虚拟键码。启动时读取 |
 | `HORIZON_LANG` | 界面语言：`en`、`zh-CN`、`ru`、`de`、`fr`、`es`、`pt-BR`。优先于设置分区里保存的选择；两者都没有时跟随系统界面语言（支持的语言），否则用英文 |
-| `LARP_DATA_DIR` | 由宿主层（VODKA）设置：调校存档位于 `<dir>\horizon\tunes.txt`。未设置时用 `%LOCALAPPDATA%\horizon\tunes.txt` |
+| `LARP_DATA_DIR` | 由宿主层（VODKA）设置：存档位于 `<dir>\horizon\` —— `tunes.txt`（每车型一行）、`presets.txt`（命名预设）、`settings.txt`（界面语言、速度表、驾驶辅助）。未设置时用 `%LOCALAPPDATA%\horizon\` |
 | `HORIZON_VEH_MENU=0` | 关闭调校菜单 |
 | `HORIZON_NO_OVERLAY=1` | 不在画面上绘制菜单，其余功能照常（用于区分卡顿是否由绘制引起） |
 
@@ -102,7 +105,8 @@ cargo build --release
 - `title` — 在进程内定位游戏映像，不依赖 loader 传入
 - `input` — 低级键盘钩子，替代 layer 的 gameinput 钩子
 - `overlay` — 在 layer 的交换链上叠绘
-- `speedo` — 速度表 HUD（Analog / Digital 布局，风格参考 Forza Horizon 系列）
+- `speedo` — 速度表 HUD（Analog / Digital 布局，风格参考 Forza Horizon 系列，含 ABS / LC / TCR 辅助徽标）
+- `assists` 与 `abs_probe` — 牵引力控制、弹射起步与 ABS 开关，以及为 HUD 的 ABS 徽标提供数据的 ABS 探针
 
 REDLINE 本身也建立在此前社区工作的基础上，同样向这些作者致谢：
 

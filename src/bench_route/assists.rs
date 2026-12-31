@@ -308,8 +308,9 @@ struct State {
     base_power: f32,
     /// Power increase written by us: (vehicle, value written). The game applies 1 + value.
     power_written: Option<(Entity, f32)>,
-    /// The car whose wheels' ABS gate bit we cleared (vehicle id), so leaving it can put ABS back.
-    abs_car: Option<u32>,
+    /// The car whose wheels' ABS gate bit we cleared: (entity, vehicle id), so leaving it can put
+    /// ABS back — and only on that very car, while it is still there.
+    abs_car: Option<(Entity, u32)>,
     lc_state: LcState,
     lc_until: Option<Instant>,
     lc_cooldown: Option<Instant>,
@@ -534,7 +535,8 @@ fn apply_abs(id: u32, on: bool) -> bool {
 fn restore_power(st: &mut State) {
     if let Some((veh, written)) = st.power_written.take() {
         let base = power_increase(st.base_power);
-        if (written - base).abs() > 1e-3 {
+        // Only write to a vehicle that is still there: the entity may have been removed since.
+        if (written - base).abs() > 1e-3 && super::handling::vehicle_ptr(veh).is_some() {
             let _ = call(super::SET_VEHICLE_CHEAT_POWER_INCREASE, &[veh.0[0], veh.0[1], f(base)]);
         }
     }
@@ -542,9 +544,14 @@ fn restore_power(st: &mut State) {
 
 fn reset(st: &mut State) {
     restore_power(st);
-    // ABS switched off by us: put the gate bit back on the car we are leaving.
-    if let Some(id) = st.abs_car.take() {
-        apply_abs(id, true);
+    // ABS switched off by us: put the gate bit back on the very car it was cleared on, and only
+    // while that car is still there: a stale id may belong to another vehicle (or nothing) once
+    // the old one is gone.
+    if let Some((veh, id)) = st.abs_car.take() {
+        let same_car = super::handling::vehicle_ptr(veh).and_then(|p| read::<u32>(p + 0x9c)) == Some(id);
+        if same_car {
+            apply_abs(id, true);
+        }
     }
     st.car = None;
     st.control = None;
@@ -607,13 +614,40 @@ pub(super) fn fast_tick() {
     let id: u32 = read(ptr + 0x9c).unwrap_or(0);
     let has_wheels = id != 0 && super::handling::wheel_comp(id).is_some();
     // ABS switch: the game only calls the ABS state machine while the wheels' ABS gate bit is set,
-    // so the switch clears that bit on the player's car (and puts it back when on). Done every
-    // tick: the game re-derives the bit whenever the wheels are set up again.
-    if has_wheels {
-        let on = abs_enabled();
-        if apply_abs(id, on) {
-            st.abs_car = if on { None } else { Some(id) };
+    // so the switch clears that bit on the player's car (and puts it back when on). While ABS is on
+    // and we never cleared the bit there is nothing to do; while it is off the clear is repeated
+    // every tick because the game re-derives the bit whenever the wheels are set up again.
+    let abs_on = abs_enabled();
+    if has_wheels && (!abs_on || st.abs_car.is_some()) {
+        if apply_abs(id, abs_on) {
+            st.abs_car = if abs_on { None } else { Some((veh, id)) };
         }
+    }
+    // The menu's engine power tune goes through the cheat power native, which is written every
+    // tick below: the game refreshes the control inputs each frame, so a value written once is
+    // gone by the next one. Only the power the tune has actually given this vehicle is taken
+    // (once its settle has passed): a new car stands at stock until its own tune is applied, never
+    // on the previous car's multiplier.
+    if let Some(power) = super::tuned_power(veh) {
+        st.base_power = power;
+    }
+    // Nothing else to do for the default settings (TCR and LC both off): skip the input reads, the
+    // telemetry read and the XInput poll, and just keep the engine power tune applied.
+    if !tcr_enabled() && !lc_enabled() {
+        st.tc.reset();
+        if st.lc_state != LcState::Idle {
+            st.lc_state = LcState::Idle;
+            st.lc_until = None;
+            st.lc_cooldown = None;
+        }
+        if st.tcr_active {
+            st.tcr_active = false;
+            TCR_ACTIVE.store(false, Ordering::Relaxed);
+        }
+        LC_ACTIVE.store(false, Ordering::Relaxed);
+        let base_power = st.base_power;
+        apply_power(&mut st, veh, base_power);
+        return;
     }
     if st.control.is_none() && LC_OK.load(Ordering::Relaxed) && id != 0 && st.control_id != id {
         st.control_id = id;
@@ -749,12 +783,6 @@ pub(super) fn fast_tick() {
             let target = (base * leave).clamp(0.0, 1.0);
             pedal(control, PEDAL_GAS, target, 55);
         }
-    }
-    // The menu's engine power tune (once its settle has passed: a held slider is not applied step
-    // by step) goes through the cheat power native. TCR leaves that native alone: it did not bite
-    // on this build (the 00:40 build wrote it every tick and nothing changed).
-    if let Some(power) = super::tune_power_settled() {
-        st.base_power = power;
     }
     if tcr_active {
         static HOLD_LOG: Mutex<Option<Instant>> = Mutex::new(None);

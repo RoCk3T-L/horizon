@@ -400,7 +400,7 @@ type Step<T> = Result<T, RouteError>;
 
 /// A script entity reference (two cells); all zero is none.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-struct Entity([u64; 2]);
+pub(super) struct Entity([u64; 2]);
 
 impl Entity {
     fn valid(self) -> bool {
@@ -670,6 +670,9 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     unsafe { handling::install_gearbox_hook(base, size) };
     // SAFETY: as above.
     unsafe { handling::check_live(base, size) };
+    // The ABS probe is installed always (the bytes are checked first and it is skipped when they
+    // do not match): its sampling is switched on only while the speedometer is on, so the HUD can
+    // still be turned on mid-session and light the ABS badge.
     // SAFETY: the image checked above.
     unsafe { abs_probe::install_hook(base, size) };
     let mut vis = 0u32;
@@ -855,18 +858,14 @@ pub(crate) fn since_epoch_ms() -> i64 {
     SPEED_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as i64
 }
 
-/// The engine power multiplier the tuning menu asked for (1.0 stock).
-pub(super) fn tune_power() -> f32 {
-    TUNE.lock().unwrap_or_else(|e| e.into_inner()).0.power
-}
-
-/// The same, once the tune has held still for [`TUNE_SETTLE`] (None while a held slider is still
-/// changing it): what the assists' fast tick applies to the engine.
-pub(super) fn tune_power_settled() -> Option<f32> {
-    if TUNE_AT.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < TUNE_SETTLE) {
-        return None;
-    }
-    Some(tune_power())
+/// The engine power multiplier the tune has given this vehicle (1.0 stock), once the tune has
+/// settled and been applied to it: None while the tune is still changing, or while the vehicle has
+/// not been given the current tune yet (so a new car never runs on the previous car's power).
+pub(super) fn tuned_power(veh: Entity) -> Option<f32> {
+    let power = TUNE.lock().unwrap_or_else(|e| e.into_inner()).0.power;
+    let given = *GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (at, tune) = given?;
+    (at == veh && tune.power == power).then_some(power)
 }
 
 /// The player's vehicle's speed, m/s, read in the last half second (none on foot).
