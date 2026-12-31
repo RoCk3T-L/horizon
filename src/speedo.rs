@@ -6,10 +6,11 @@
 //!
 //! The script tick publishes the telemetry snapshot and the game's visibility checks (`bench_route`);
 //! this module only reads them, builds the FUI layer at about 30 Hz and hands it to `fui`'s HUD slot.
-//! HUD digits and letters are Archivo Italic (the 1 and 4 from Noto Sans Italic), both under the
-//! SIL Open Font License, drawn from the atlas with a drawn drop shadow; the RPM numbers use Fira
-//! Sans Condensed. The dial, needle, ring, rail and gear plates are our own materials in `fui.hlsl`
-//! and plain boxes.
+//! HUD digits and letters are Archivo Italic (the 1 and 4 from Noto Sans Italic), the analogue
+//! assist badges are upright Archivo Bold turned letter by letter along the arc, and the digital
+//! assist labels are a bolder Archivo Italic; all are under the SIL Open Font License and drawn
+//! from the atlas with a drawn drop shadow, while the RPM numbers use Fira Sans Condensed. The
+//! dial, needle, ring, rail and gear plates are our own materials in `fui.hlsl` and plain boxes.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
@@ -22,7 +23,82 @@ use crate::fui::{Align, Face, Item, Layer, Slot};
 const MPH_PER_MPS: f32 = 2.236_936;
 const MAGENTA: [f32; 4] = [1.0, 0.0, 136.0 / 255.0, 1.0];
 const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+/// The FH6 HUD's assist light cyan.
+const ASSIST_CYAN: [f32; 4] = [56.0 / 255.0, 232.0 / 255.0, 248.0 / 255.0, 1.0];
 const MARGIN: f32 = 28.0;
+
+/// One driving assist as the HUD shows it: whether its badge is enabled and whether it is lit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AssistState {
+    pub on: bool,
+    pub active: bool,
+}
+
+/// The three FH6 assist badges: ABS, Launch Control and Traction Control (shown as TCR).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Assists {
+    pub abs: AssistState,
+    pub lc: AssistState,
+    pub tcr: AssistState,
+}
+
+impl Assists {
+    #[cfg(test)]
+    pub fn all_idle() -> Self {
+        Self {
+            abs: AssistState { on: true, active: false },
+            lc: AssistState { on: true, active: false },
+            tcr: AssistState { on: true, active: false },
+        }
+    }
+}
+
+/// Current assist badges. ABS is wired to the native clamp detection; LC and TCR are UI-only
+/// for now. Under the debug build HORIZON_ASSIST_HIDE=lc,tcr hides badges and
+/// HORIZON_ASSIST_FORCE=abs,lc,tcr lights them, for checking the layouts.
+fn assists() -> Assists {
+    let a = Assists {
+        abs: AssistState { on: true, active: crate::bench_route::abs_active() },
+        lc: AssistState { on: crate::bench_route::assists::lc_enabled(), active: crate::bench_route::assists::lc_active() },
+        tcr: AssistState { on: crate::bench_route::assists::tcr_enabled(), active: crate::bench_route::assists::tcr_active() },
+    };
+    #[cfg(feature = "debug")]
+    let a = {
+        let mut a = a;
+        let (hide, force) = assist_overrides();
+        if hide & 1 != 0 { a.abs.on = false; }
+        if hide & 2 != 0 { a.lc.on = false; }
+        if hide & 4 != 0 { a.tcr.on = false; }
+        if force & 1 != 0 && a.abs.on { a.abs.active = true; }
+        if force & 2 != 0 && a.lc.on { a.lc.active = true; }
+        if force & 4 != 0 && a.tcr.on { a.tcr.active = true; }
+        a
+    };
+    a
+}
+
+#[cfg(feature = "debug")]
+fn assist_overrides() -> (u8, u8) {
+    use std::sync::OnceLock;
+    static OVERRIDES: OnceLock<(u8, u8)> = OnceLock::new();
+    *OVERRIDES.get_or_init(|| {
+        let parse = |name: &str| {
+            let mut mask = 0u8;
+            if let Ok(v) = std::env::var(name) {
+                for part in v.split(',') {
+                    match part.trim().to_ascii_lowercase().as_str() {
+                        "abs" => mask |= 1,
+                        "lc" => mask |= 2,
+                        "tcr" | "tcs" | "tc" => mask |= 4,
+                        _ => {}
+                    }
+                }
+            }
+            mask
+        };
+        (parse("HORIZON_ASSIST_HIDE"), parse("HORIZON_ASSIST_FORCE"))
+    })
+}
 /// How long the gauge takes to fade in and out (seconds), keeping its last values while it goes.
 const FADE_SECS: f32 = 0.15;
 
@@ -262,14 +338,15 @@ pub fn frame() {
     let dx = (offset_x() as f32).clamp(-screen_w - bl * scale, -br * scale);
     let dy = (offset_y() as f32).clamp(-1080.0 - bt * scale, -bb * scale);
 
-    let mut out_items = Vec::with_capacity(32);
+    let mut out_items = Vec::with_capacity(48);
+    let assists = assists();
     match style {
         Style::Analogue => {
-            let angle = analogue(&mut out_items, &tel, st.speed, st.rpm, st.prev_needle, dt);
+            let angle = analogue(&mut out_items, &tel, st.speed, st.rpm, st.prev_needle, dt, assists);
             st.prev_needle = Some(angle);
         }
         Style::Digital => {
-            digital(&mut out_items, &tel, st.speed, st.rpm);
+            digital(&mut out_items, &tel, st.speed, st.rpm, assists);
             st.prev_needle = None;
         }
         Style::Off => {}
@@ -396,15 +473,21 @@ fn speed_row(out: &mut Vec<Item>, x_right: f32, baseline: f32, size: f32, squeez
     }
 }
 
-/// A unit label ("MPH") right-aligned at `x_right`: the Analogue dial's larger bare letters, or
-/// the Digital panel's smaller letters with an underline `(gap, thickness)` below them.
-fn unit_label(out: &mut Vec<Item>, x_right: f32, baseline: f32, label: &str, size: f32, alpha: f32, underline: Option<(f32, f32)>) {
-    let w = crate::fui::measure(Face::Hud, size, label);
+/// A unit label ("MPH"): the Analogue dial's larger bare letters (right-aligned), or the Digital
+/// panel's smaller letters (centred on the label stack's axis) with an underline `(gap,
+/// thickness)` below them.
+fn unit_label(out: &mut Vec<Item>, x: f32, baseline: f32, label: &str, size: f32, face: Face, align: Align, alpha: f32, underline: Option<(f32, f32)>) {
+    let w = crate::fui::measure(face, size, label);
     if let Some((gap, thickness)) = underline {
+        let (ux, uw) = match align {
+            Align::Right => (x - w, w),
+            Align::Centre => (x - w / 2.0, w - 0.75),
+            Align::Left => (x, w),
+        };
         out.push(Item::Box {
-            x: x_right - w,
+            x: ux,
             y: baseline + gap,
-            w,
+            w: uw,
             h: thickness,
             slant: 0.0,
             top: with_alpha(WHITE, alpha),
@@ -412,27 +495,224 @@ fn unit_label(out: &mut Vec<Item>, x_right: f32, baseline: f32, label: &str, siz
         });
     }
     out.push(Item::Text {
-        x: x_right + 2.0,
+        x: x + 2.0,
         y: baseline + 2.0,
         size,
-        face: Face::Hud,
-        align: Align::Right,
+        face,
+        align,
         colour: [0.0, 0.0, 0.0, alpha * 0.18],
         text: label.to_owned(),
     });
     out.push(Item::Text {
-        x: x_right,
+        x,
         y: baseline,
         size,
-        face: Face::Hud,
-        align: Align::Right,
+        face,
+        align,
         colour: with_alpha(WHITE, alpha),
         text: label.to_owned(),
     });
 }
 
+/// The three FH6 assist wedges above the gear ring: LC, TCR, ABS left to right, only the enabled
+/// ones shown and re-centred; an active one gets the cyan rim and a white label.
+///
+/// Geometry and colours are taken from the FH6 reference with the black display underneath
+/// factored out: the fill is a white (or cyan when active) overlay fading toward the inner radius,
+/// not an opaque dark plate.
+fn analog_assists(out: &mut Vec<Item>, ox: f32, oy: f32, assists: &Assists) {
+    let entries = [("LC", assists.lc), ("TCR", assists.tcr), ("ABS", assists.abs)];
+    let shown: Vec<(&str, AssistState)> = entries.iter().copied().filter(|(_, s)| s.on).collect();
+    let n = shown.len();
+    if n == 0 {
+        return;
+    }
+    let cx = ox + 144.0;
+    let cy = oy + 144.0;
+    // 51..82 of the 144-unit radius, 37.5 degrees wide with a 2.5 degree gap (40 degree pitch).
+    let r_in = 51.0 / 144.0;
+    let r_out = 82.2 / 144.0;
+    let pitch = 40.0f32;
+    let half = 18.75f32;
+    let norm = |deg: f32| {
+        let mut d = deg % 360.0;
+        if d > 180.0 {
+            d -= 360.0;
+        }
+        d
+    };
+    for (i, (label, state)) in shown.iter().enumerate() {
+        let offset = (i as f32 - (n as f32 - 1.0) / 2.0) * pitch;
+        let center_deg = 270.0 + offset;
+        let a0 = norm(center_deg - half);
+        let a1 = norm(center_deg + half);
+        let (fill_top, fill_bottom) = if state.active {
+            (with_alpha(ASSIST_CYAN, 0.21), with_alpha(ASSIST_CYAN, 0.01))
+        } else {
+            (with_alpha(WHITE, 0.12), with_alpha(WHITE, 0.0))
+        };
+        out.push(Item::Wedge {
+            x: ox,
+            y: oy,
+            size: 288.0,
+            inner: r_in,
+            outer: r_out,
+            a0,
+            a1,
+            top: fill_top,
+            bottom: fill_bottom,
+            border: 0.0,
+        });
+        if state.active {
+            let edge = with_alpha(ASSIST_CYAN, 0.82);
+            out.push(Item::Wedge {
+                x: ox,
+                y: oy,
+                size: 288.0,
+                inner: r_in,
+                outer: r_out,
+                a0,
+                a1,
+                top: edge,
+                bottom: edge,
+                border: 2.0,
+            });
+        }
+        // The label follows the wedge's arc: each letter sits at its own point on the circle and
+        // turns with the tangent there (so T leans left, C stays upright, R leans right), rather
+        // than the whole word being rotated as one rigid run.
+        let size = 13.6f32;
+        let radius = 68.35f32;
+        let tracking = 0.3f32;
+        let alpha = if state.active { 1.0 } else { 0.29 };
+        let letters: Vec<char> = label.chars().collect();
+        let advances: Vec<f32> = letters.iter().map(|c| crate::fui::measure(Face::Assist, size, &c.to_string())).collect();
+        let total: f32 = advances.iter().sum::<f32>() + tracking * (letters.len().saturating_sub(1)) as f32;
+        let mut pen = -total / 2.0;
+        for (ch, advance) in letters.iter().zip(advances.iter()) {
+            let along = pen + advance / 2.0;
+            let theta = center_deg + (along / radius).to_degrees();
+            let (tx, ty) = point(cx, cy, radius, theta);
+            let base = ty + 0.36 * size;
+            let angle = theta - 270.0;
+            out.push(Item::TextRot {
+                x: tx + 0.7,
+                y: base + 0.7,
+                size,
+                face: Face::Assist,
+                align: Align::Centre,
+                colour: [0.0, 0.0, 0.0, alpha * 0.30],
+                text: ch.to_string(),
+                squeeze: 1.0,
+                angle,
+            });
+            out.push(Item::TextRot {
+                x: tx,
+                y: base,
+                size,
+                face: Face::Assist,
+                align: Align::Centre,
+                colour: with_alpha(WHITE, alpha),
+                text: ch.to_string(),
+                squeeze: 1.0,
+                angle,
+            });
+            pen += advance + tracking;
+        }
+    }
+}
+
+/// The Digital panel's right-hand label stack: the unit on top, then the enabled assists in
+/// ABS, LC, TCR order; the active one gets the cyan label and slanted teal plate with its
+/// bottom and right cyan edges.
+fn digital_assists(out: &mut Vec<Item>, ox: f32, oy: f32, assists: &Assists) {
+    let entries = [("ABS", assists.abs), ("LC", assists.lc), ("TCR", assists.tcr)];
+    let shown: Vec<(&str, AssistState)> = entries.iter().copied().filter(|(_, s)| s.on).collect();
+    let n = shown.len();
+    // The stack is bottom-aligned just above the RPM rail: the lowest badge keeps the same
+    // baseline and the unit label moves down as badges are turned off, as in the reference.
+    // The stack is bottom-aligned and sits down-left so that, with a badge lit, the plate's
+    // slanted bottom line meets the right edge of the RPM rail.
+    let bottom = oy + 125.75;
+    let spacing = 19.85f32;
+    let unit_gap = 22.85f32;
+    let unit_y = if n > 0 { bottom - (n as f32 - 1.0) * spacing - unit_gap } else { bottom };
+    // The labels are centred on an oblique axis (the italic slant of the stack), so a row sits
+    // further right the higher it is; the bottom row's centre sits just clear of the speed digits.
+    let slant = 0.1821f32;
+    let axis = |baseline: f32| ox + 266.75 + slant * (bottom - baseline);
+    let unit_size = 22.1f32;
+    unit_label(out, axis(unit_y), unit_y, "MPH", unit_size, Face::Hud, Align::Centre, 0.282, Some((2.75, 2.2)));
+    for (i, (label, state)) in shown.iter().enumerate() {
+        let baseline = bottom - (n - 1 - i) as f32 * spacing;
+        let cx = axis(baseline);
+        let size = 16.25f32;
+        let w = crate::fui::measure(Face::AssistItalic, size, label);
+        if state.active {
+            // A faint teal plate that deepens toward the bottom, a bottom bar ramping from
+            // transparent at the left to cyan at the right, and a short right-hand accent rising
+            // from the bottom-right corner.
+            let bw = w + 8.1;
+            let bh = 18.0;
+            let by = baseline - 12.4;
+            let bx = cx - 1.5 - bw / 2.0;
+            out.push(Item::Box {
+                x: bx,
+                y: by,
+                w: bw,
+                h: bh,
+                slant: slant * bh,
+                top: with_alpha(ASSIST_CYAN, 0.03),
+                bottom: with_alpha(ASSIST_CYAN, 0.28),
+            });
+            let bar_h = 1.8f32;
+            let slices = 14;
+            for s in 0..slices {
+                let t = (s as f32 + 0.5) / slices as f32;
+                let colour = with_alpha(ASSIST_CYAN, 0.72 * t);
+                out.push(Item::Box {
+                    x: bx + bw * s as f32 / slices as f32,
+                    y: by + bh - bar_h,
+                    w: bw / slices as f32,
+                    h: bar_h,
+                    slant: 0.0,
+                    top: colour,
+                    bottom: colour,
+                });
+            }
+            let acc_w = 1.1f32;
+            let acc_h = 6.4f32;
+            let edge = with_alpha(ASSIST_CYAN, 0.78);
+            out.push(Item::Box {
+                x: bx + bw - acc_w + 0.5,
+                y: by + bh - acc_h,
+                w: acc_w,
+                h: acc_h,
+                slant: slant * acc_h,
+                top: edge,
+                bottom: edge,
+            });
+        }
+        let colour = if state.active {
+            with_alpha(ASSIST_CYAN, 1.0)
+        } else {
+            with_alpha(WHITE, 0.282)
+        };
+        out.push(Item::TextFit {
+            x: cx,
+            y: baseline,
+            size,
+            face: Face::AssistItalic,
+            align: Align::Centre,
+            colour,
+            text: (*label).to_owned(),
+            squeeze: 1.0,
+        });
+    }
+}
+
 /// The Analogue dial, laid out in a 288x288 box. Returns the needle angle.
-fn analogue(out: &mut Vec<Item>, tel: &HudTelemetry, speed_mps: f32, rpm: f32, prev_angle: Option<f32>, dt: f32) -> f32 {
+fn analogue(out: &mut Vec<Item>, tel: &HudTelemetry, speed_mps: f32, rpm: f32, prev_angle: Option<f32>, dt: f32, assists: Assists) -> f32 {
     let r = 144.0f32;
     let ox = -(288.0 + MARGIN);
     let oy = -(288.0 + MARGIN);
@@ -470,6 +750,9 @@ fn analogue(out: &mut Vec<Item>, tel: &HudTelemetry, speed_mps: f32, rpm: f32, p
         };
         hud_text(out, nx, ny + 3.2, 15.4, Face::Text, Align::Centre, colour, 0.92, (1.2, 1.2), 0.13, v.to_string());
     }
+
+    // The assist wedges sit behind the needle and the gear ring, like the FH6 HUD.
+    analog_assists(out, ox, oy, &assists);
 
     // The gear at the centre: a thin ring (white at 30%, turning magenta at the engine's redline,
     // not the up-shift point) with the digit standing in it.
@@ -513,12 +796,12 @@ fn analogue(out: &mut Vec<Item>, tel: &HudTelemetry, speed_mps: f32, rpm: f32, p
 
     // The speed digits at the bottom-right of the box, with the unit label above them.
     speed_row(out, ox + 272.8, oy + 281.7, 123.5, 1.015, 56.0, (2.2, 2.2), 0.20, 1.0, speed_mps);
-    unit_label(out, ox + 284.0, oy + 181.0, "MPH", 29.7, 0.50, None);
+    unit_label(out, ox + 284.0, oy + 181.0, "MPH", 29.7, Face::Hud, Align::Right, 0.50, None);
     angle
 }
 
 /// The Digital panel, laid out in a 302x160 box.
-fn digital(out: &mut Vec<Item>, tel: &HudTelemetry, speed_mps: f32, rpm: f32) {
+fn digital(out: &mut Vec<Item>, tel: &HudTelemetry, speed_mps: f32, rpm: f32, assists: Assists) {
     let ox = -(302.0 + MARGIN);
     let oy = -(160.0 + MARGIN);
     let redline = tel.redline.clamp(1000.0, 25000.0);
@@ -573,8 +856,8 @@ fn digital(out: &mut Vec<Item>, tel: &HudTelemetry, speed_mps: f32, rpm: f32) {
     // The three tall speed digits.
     speed_row(out, ox + 251.5, oy + 128.0, 140.0, 1.02, 60.0, (2.5, 2.5), 0.20, 0.80, speed_mps);
 
-    // The unit label sits just above the RPM rail, at its right end.
-    unit_label(out, ox + 287.0, oy + 124.0, "MPH", 22.5, 0.34, Some((3.5, 2.5)));
+    // The unit and assist labels run down the right side, between the digits and the rail.
+    digital_assists(out, ox, oy, &assists);
 
     // The RPM rail material: gradient track, magenta redline zone, marker, halo and glow.
     // Its 302x24 box is 14.5 px left of the content box.
@@ -630,18 +913,68 @@ mod tests {
     fn both_gauges_build() {
         let tel = HudTelemetry { speed_mps: 42.0, rpm: 5200.0, redline: 7000.0, gear: 3 };
         let mut analogue_items = Vec::new();
-        analogue(&mut analogue_items, &tel, 42.0, 5200.0, None, 0.0);
+        analogue(&mut analogue_items, &tel, 42.0, 5200.0, None, 0.0, Assists::all_idle());
         assert!(analogue_items.len() > 8 && analogue_items.len() < 80, "{}", analogue_items.len());
         let mut digital_items = Vec::new();
-        digital(&mut digital_items, &tel, 42.0, 5200.0);
+        digital(&mut digital_items, &tel, 42.0, 5200.0, Assists::all_idle());
         assert!(digital_items.len() > 8 && digital_items.len() < 60, "{}", digital_items.len());
         for gear in [-1, 0, 1] {
             let tel = HudTelemetry { gear, ..tel };
             let mut out = Vec::new();
-            analogue(&mut out, &tel, 0.0, 0.0, None, 0.0);
-            digital(&mut out, &tel, 0.0, 0.0);
+            analogue(&mut out, &tel, 0.0, 0.0, None, 0.0, Assists::all_idle());
+            digital(&mut out, &tel, 0.0, 0.0, Assists::all_idle());
             assert!(!out.is_empty());
         }
+    }
+
+    #[test]
+    fn assist_badges_follow_enabled_and_active_states() {
+        let tel = HudTelemetry { speed_mps: 42.0, rpm: 5200.0, redline: 7000.0, gear: 3 };
+        let mut out = Vec::new();
+        analogue(&mut out, &tel, 42.0, 5200.0, None, 0.0, Assists::all_idle());
+        let rot: Vec<&str> = out
+            .iter()
+            .filter_map(|i| match i {
+                Item::TextRot { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rot, ["L", "L", "C", "C", "T", "T", "C", "C", "R", "R", "A", "A", "B", "B", "S", "S"]);
+        assert_eq!(out.iter().filter(|i| matches!(i, Item::Wedge { border: 0.0, .. })).count(), 3);
+        assert_eq!(out.iter().filter(|i| matches!(i, Item::Wedge { border, .. } if *border > 0.0)).count(), 0);
+        let abs_on = Assists {
+            abs: AssistState { on: true, active: true },
+            lc: AssistState { on: true, active: false },
+            tcr: AssistState { on: true, active: false },
+        };
+        let mut out = Vec::new();
+        analogue(&mut out, &tel, 42.0, 5200.0, None, 0.0, abs_on);
+        assert_eq!(out.iter().filter(|i| matches!(i, Item::Wedge { border, .. } if *border > 0.0)).count(), 1);
+        let abs_only = Assists {
+            abs: AssistState { on: true, active: true },
+            lc: AssistState { on: false, active: false },
+            tcr: AssistState { on: false, active: false },
+        };
+        let mut out = Vec::new();
+        digital(&mut out, &tel, 42.0, 5200.0, abs_only);
+        let texts: Vec<&str> = out
+            .iter()
+            .filter_map(|i| match i {
+                Item::Text { text, .. } | Item::TextFit { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"ABS") && !texts.contains(&"LC") && !texts.contains(&"TCR"));
+        let mut out = Vec::new();
+        digital(&mut out, &tel, 42.0, 5200.0, Assists::all_idle());
+        let texts: Vec<&str> = out
+            .iter()
+            .filter_map(|i| match i {
+                Item::Text { text, .. } | Item::TextFit { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"ABS") && texts.contains(&"LC") && texts.contains(&"TCR"));
     }
 
     #[test]
@@ -652,16 +985,16 @@ mod tests {
             items.iter().any(|i| matches!(i, Item::TextFit { text, colour: c, .. } if text == "3" && *c == colour))
         };
         let mut out = Vec::new();
-        analogue(&mut out, &below, 0.0, 6800.0, None, 0.0);
+        analogue(&mut out, &below, 0.0, 6800.0, None, 0.0, Assists::all_idle());
         assert!(has(&out, WHITE) && !has(&out, MAGENTA));
         let mut out = Vec::new();
-        analogue(&mut out, &at, 0.0, 7000.0, None, 0.0);
+        analogue(&mut out, &at, 0.0, 7000.0, None, 0.0, Assists::all_idle());
         assert!(has(&out, MAGENTA) && !has(&out, WHITE));
         let mut out = Vec::new();
-        digital(&mut out, &below, 0.0, 6800.0);
+        digital(&mut out, &below, 0.0, 6800.0, Assists::all_idle());
         assert!(has(&out, WHITE) && !has(&out, MAGENTA));
         let mut out = Vec::new();
-        digital(&mut out, &at, 0.0, 7000.0);
+        digital(&mut out, &at, 0.0, 7000.0, Assists::all_idle());
         assert!(has(&out, MAGENTA) && !has(&out, WHITE));
     }
 
@@ -669,7 +1002,51 @@ mod tests {
     #[ignore]
     fn dump_preview_items() {
         let Ok(path) = std::env::var("HORIZON_PREVIEW_JSON") else { return };
-        let states: Vec<(&str, Style, HudTelemetry, f32, f32, Option<f32>)> = vec![
+        let idle = Assists::all_idle();
+        let abs_on = Assists {
+            abs: AssistState { on: true, active: true },
+            lc: AssistState { on: false, active: false },
+            tcr: AssistState { on: false, active: false },
+        };
+        let all_on = Assists {
+            abs: AssistState { on: true, active: true },
+            lc: AssistState { on: true, active: true },
+            tcr: AssistState { on: true, active: true },
+        };
+        let lc_abs = Assists {
+            abs: AssistState { on: true, active: false },
+            lc: AssistState { on: true, active: false },
+            tcr: AssistState { on: false, active: false },
+        };
+        let abs_only = Assists {
+            abs: AssistState { on: true, active: false },
+            lc: AssistState { on: false, active: false },
+            tcr: AssistState { on: false, active: false },
+        };
+        let none = Assists {
+            abs: AssistState { on: false, active: false },
+            lc: AssistState { on: false, active: false },
+            tcr: AssistState { on: false, active: false },
+        };
+        let states: Vec<(&str, Style, HudTelemetry, f32, f32, Option<f32>, Assists)> = vec![
+            (
+                "validate_analog",
+                Style::Analogue,
+                HudTelemetry { speed_mps: 0.0, rpm: 0.0, redline: 7000.0, gear: 1 },
+                0.0,
+                0.0,
+                None,
+                none,
+            ),
+            (
+                "validate_digital",
+                Style::Digital,
+                HudTelemetry { speed_mps: 46.0 / MPH_PER_MPS, rpm: 2800.0, redline: 7000.0, gear: 2 },
+                46.0 / MPH_PER_MPS,
+                2800.0,
+                None,
+                none,
+            ),
             (
                 "analogue",
                 Style::Analogue,
@@ -677,6 +1054,7 @@ mod tests {
                 74.0 / MPH_PER_MPS,
                 9400.0,
                 None,
+                idle,
             ),
             (
                 "digital",
@@ -685,6 +1063,25 @@ mod tests {
                 224.0 / MPH_PER_MPS,
                 7800.0,
                 None,
+                idle,
+            ),
+            (
+                "analogue_2",
+                Style::Analogue,
+                HudTelemetry { speed_mps: 74.0 / MPH_PER_MPS, rpm: 9400.0, redline: 9200.0, gear: 1 },
+                74.0 / MPH_PER_MPS,
+                9400.0,
+                None,
+                lc_abs,
+            ),
+            (
+                "analogue_1",
+                Style::Analogue,
+                HudTelemetry { speed_mps: 74.0 / MPH_PER_MPS, rpm: 9400.0, redline: 9200.0, gear: 1 },
+                74.0 / MPH_PER_MPS,
+                9400.0,
+                None,
+                abs_only,
             ),
             (
                 "analogue_low",
@@ -693,70 +1090,132 @@ mod tests {
                 24.0 / MPH_PER_MPS,
                 1800.0,
                 None,
+                abs_on,
+            ),
+            (
+                "digital_2",
+                Style::Digital,
+                HudTelemetry { speed_mps: 224.0 / MPH_PER_MPS, rpm: 7800.0, redline: 7200.0, gear: 3 },
+                224.0 / MPH_PER_MPS,
+                7800.0,
+                None,
+                lc_abs,
+            ),
+            (
+                "digital_1",
+                Style::Digital,
+                HudTelemetry { speed_mps: 224.0 / MPH_PER_MPS, rpm: 7800.0, redline: 7200.0, gear: 3 },
+                224.0 / MPH_PER_MPS,
+                7800.0,
+                None,
+                abs_only,
+            ),
+            (
+                "digital_abs",
+                Style::Digital,
+                HudTelemetry { speed_mps: 224.0 / MPH_PER_MPS, rpm: 7800.0, redline: 7200.0, gear: 3 },
+                224.0 / MPH_PER_MPS,
+                7800.0,
+                None,
+                abs_on,
+            ),
+            (
+                "analogue_all_on",
+                Style::Analogue,
+                HudTelemetry { speed_mps: 74.0 / MPH_PER_MPS, rpm: 9400.0, redline: 9200.0, gear: 1 },
+                74.0 / MPH_PER_MPS,
+                9400.0,
+                None,
+                all_on,
+            ),
+            (
+                "digital_all_on",
+                Style::Digital,
+                HudTelemetry { speed_mps: 224.0 / MPH_PER_MPS, rpm: 7800.0, redline: 7200.0, gear: 3 },
+                224.0 / MPH_PER_MPS,
+                7800.0,
+                None,
+                all_on,
             ),
         ];
+        let (ow, oh) = (2560.0f32, 1440.0f32);
+        let k = oh / 1080.0;
         let mut json = String::from("[\n");
-        for (i, (name, style, tel, speed, rpm, prev)) in states.into_iter().enumerate() {
+        for (i, (name, style, tel, speed, rpm, prev, assists)) in states.into_iter().enumerate() {
             let mut items = Vec::new();
             match style {
                 Style::Analogue => {
-                    analogue(&mut items, &tel, speed, rpm, prev, 0.0);
+                    analogue(&mut items, &tel, speed, rpm, prev, 0.0, assists);
                 }
-                Style::Digital => digital(&mut items, &tel, speed, rpm),
+                Style::Digital => digital(&mut items, &tel, speed, rpm, assists),
                 Style::Off => {}
             }
             if i > 0 {
                 json.push_str(",\n");
             }
-            json.push_str(&format!("{{\"name\":\"{name}\",\"width\":1920,\"height\":1080,\"items\":["));
-            for (k, item) in items.iter().enumerate() {
-                if k > 0 {
+            json.push_str(&format!("{{\"name\":\"{name}\",\"width\":2560,\"height\":1440,\"items\":["));
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
                     json.push(',');
                 }
                 match item {
                     Item::Box { x, y, w, h, slant, top, bottom } => {
                         json.push_str(&format!(
                             "{{\"kind\":\"box\",\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"slant\":{},\"top\":[{},{},{},{}],\"bottom\":[{},{},{},{}]}}",
-                            x + 1920.0, y + 1080.0, w, h, slant,
+                            x * k + ow, y * k + oh, w * k, h * k, slant * k,
                             top[0], top[1], top[2], top[3], bottom[0], bottom[1], bottom[2], bottom[3]
                         ));
                     }
                     Item::Text { x, y, size, face, align, colour, text } => {
                         json.push_str(&format!(
                             "{{\"kind\":\"text\",\"x\":{},\"y\":{},\"size\":{},\"face\":{},\"align\":\"{}\",\"colour\":[{},{},{},{}],\"squeeze\":1.0,\"text\":\"{}\"}}",
-                            x + 1920.0, y + 1080.0, size, *face as usize, align_name(*align),
+                            x * k + ow, y * k + oh, size * k, *face as usize, align_name(*align),
                             colour[0], colour[1], colour[2], colour[3], escape(text)
                         ));
                     }
                     Item::TextFit { x, y, size, face, align, colour, text, squeeze } => {
                         json.push_str(&format!(
                             "{{\"kind\":\"text\",\"x\":{},\"y\":{},\"size\":{},\"face\":{},\"align\":\"{}\",\"colour\":[{},{},{},{}],\"squeeze\":{},\"text\":\"{}\"}}",
-                            x + 1920.0, y + 1080.0, size, *face as usize, align_name(*align),
+                            x * k + ow, y * k + oh, size * k, *face as usize, align_name(*align),
                             colour[0], colour[1], colour[2], colour[3], squeeze, escape(text)
+                        ));
+                    }
+                    Item::TextRot { x, y, size, face, align, colour, text, squeeze, angle } => {
+                        json.push_str(&format!(
+                            "{{\"kind\":\"text_rot\",\"x\":{},\"y\":{},\"size\":{},\"face\":{},\"align\":\"{}\",\"colour\":[{},{},{},{}],\"text\":\"{}\",\"squeeze\":{},\"angle\":{}}}",
+                            x * k + ow, y * k + oh, size * k, *face as u8, align_name(*align),
+                            colour[0], colour[1], colour[2], colour[3], escape(text), squeeze, angle
+                        ));
+                    }
+                    Item::Wedge { x, y, size, inner, outer, a0, a1, top, bottom, border } => {
+                        json.push_str(&format!(
+                            "{{\"kind\":\"wedge\",\"x\":{},\"y\":{},\"size\":{},\"inner\":{},\"outer\":{},\"a0\":{},\"a1\":{},\"top\":[{},{},{},{}],\"bottom\":[{},{},{},{}],\"border\":{}}}",
+                            x * k + ow, y * k + oh, size * k, inner, outer, a0, a1,
+                            top[0], top[1], top[2], top[3], bottom[0], bottom[1], bottom[2], bottom[3], border * k
                         ));
                     }
                     Item::AnalogGauge { x, y, size, redline, dash, .. } => {
                         json.push_str(&format!(
                             "{{\"kind\":\"analog_gauge\",\"x\":{},\"y\":{},\"size\":{},\"redline\":{},\"dash\":{}}}",
-                            x + 1920.0, y + 1080.0, size, redline, dash
+                            x * k + ow, y * k + oh, size * k, redline, dash
                         ));
                     }
                     Item::AnalogNeedle { x, y, size, angle, blur, .. } => {
                         json.push_str(&format!(
                             "{{\"kind\":\"analog_needle\",\"x\":{},\"y\":{},\"size\":{},\"angle\":{},\"blur\":{}}}",
-                            x + 1920.0, y + 1080.0, size, angle, blur
+                            x * k + ow, y * k + oh, size * k, angle, blur
                         ));
                     }
                     Item::DigitalGauge { x, y, w, h, current, redline, .. } => {
                         json.push_str(&format!(
                             "{{\"kind\":\"digital_gauge\",\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"current\":{},\"redline\":{}}}",
-                            x + 1920.0, y + 1080.0, w, h, current, redline
+                            x * k + ow, y * k + oh, w * k, h * k, current, redline
                         ));
                     }
                     Item::Ring { x, y, size, inner, outer, glow, strength, colour, glow_colour } => {
                         json.push_str(&format!(
                             "{{\"kind\":\"ring\",\"x\":{},\"y\":{},\"size\":{},\"inner\":{},\"outer\":{},\"glow\":{},\"strength\":{},\"colour\":[{},{},{},{}],\"glow_colour\":[{},{},{},{}]}}",
-                            x + 1920.0, y + 1080.0, size, inner, outer, glow, strength,
+                            x * k + ow, y * k + oh, size * k, inner, outer, glow, strength,
                             colour[0], colour[1], colour[2], colour[3],
                             glow_colour[0], glow_colour[1], glow_colour[2], glow_colour[3]
                         ));

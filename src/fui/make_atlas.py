@@ -4,15 +4,17 @@
 Faces: 0 SemiBold (menu text), 1 ExtraBold Italic (titles and numbers, drawn larger so big
 numbers stay sharp), 2 the speedometer's HUD digits and letters (Archivo Italic, a condensed
 oblique cut; the 1 and 4 are taken from Noto Sans Italic, whose shapes sit closer to the game's
-HUD). Faces 0-1 come from Fira Sans Condensed and Noto Sans SC; face 2 comes from Archivo and
-Noto Sans. All are under the SIL Open Font License 1.1 (FONT-OFL.txt).
+HUD), 3 the analogue assist badges (upright Archivo Bold, turned letter by letter along the
+arc), 4 the digital panel's assist labels (Archivo Italic, bolder and more condensed). Faces 0-1
+come from Fira Sans Condensed and Noto Sans SC; faces 2-4 come from Archivo and Noto Sans. All
+are under the SIL Open Font License 1.1 (FONT-OFL.txt).
 
 The characters are ASCII, plus every non-ASCII character in the Rust sources under src (so a
 translation's or debug readout's new letters are picked up by re-running this); face 2 only
 carries the HUD's own characters. Glyphs are drawn at EMS pixels with a PAD border; the shader
 shrinks them.
 
-    python3 make_atlas.py <dir with the Fira TTFs, Archivo Italic and Noto Sans Italic> <Noto Sans SC TTF> [src/lang.rs]
+    python3 make_atlas.py <dir with the Fira TTFs, Archivo upright and italic and Noto Sans Italic> <Noto Sans SC TTF> [src/lang.rs]
 """
 
 import os
@@ -20,7 +22,7 @@ import sys
 from PIL import Image, ImageDraw, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-EMS = (56, 120, 220)
+EMS = (56, 120, 220, 220, 220)
 W = 1024
 PAD = 3
 FIRA = ("FiraSansCondensed-SemiBold.ttf", "FiraSansCondensed-ExtraBoldItalic.ttf")
@@ -34,7 +36,15 @@ HUD_AXES = (520, 68)
 HUD_ALT_FONT = "NotoSans-Italic-VF.ttf"
 HUD_ALT_AXES = (580, 74)
 HUD_ALT_CHARS = {"1", "4"}
-HUD_CHARS = sorted(set("0123456789RNMPH?"))
+HUD_CHARS = sorted(set("0123456789ABCLMNPRSTH?"))
+# Face 3: the analogue assist badges (upright bold Archivo; only the per-letter arc rotation
+# tilts them). Only the badge letters.
+ASSIST_FONT = "Archivo-Upright-VF.ttf"
+ASSIST_AXES = (800, 95)
+# Face 4: the digital panel's assist labels (bolder, more condensed oblique).
+ASSIST_ITALIC_FONT = "Archivo-Italic-VF.ttf"
+ASSIST_ITALIC_AXES = (750, 92)
+ASSIST_CHARS = sorted(set("ABCLKMHPRST/ "))
 
 
 def lz4_compress(data):
@@ -120,12 +130,21 @@ def main():
     hud.set_variation_by_axes(list(HUD_AXES))
     hud_alt = ImageFont.truetype(os.path.join(fonts, HUD_ALT_FONT), EMS[2])
     hud_alt.set_variation_by_axes(list(HUD_ALT_AXES))
+    assist = ImageFont.truetype(os.path.join(fonts, ASSIST_FONT), EMS[3])
+    assist.set_variation_by_axes(list(ASSIST_AXES))
+    assist_italic = ImageFont.truetype(os.path.join(fonts, ASSIST_ITALIC_FONT), EMS[4])
+    assist_italic.set_variation_by_axes(list(ASSIST_ITALIC_AXES))
     x, y, row = 0, 0, 0
     glyphs = [[] for _ in EMS]
     for fi in range(len(EMS)):
-        for ch in (HUD_CHARS if fi == 2 else chars):
+        face_chars = HUD_CHARS if fi == 2 else ASSIST_CHARS if fi >= 3 else chars
+        for ch in face_chars:
             if fi == 2:
                 font = hud_alt if ch in HUD_ALT_CHARS else hud
+            elif fi == 3:
+                font = assist
+            elif fi == 4:
+                font = assist_italic
             else:
                 fira, cjk_font = faces[fi]
                 font = cjk_font if cjk(ch) else fira

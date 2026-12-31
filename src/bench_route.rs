@@ -36,6 +36,8 @@ pub mod stance;
 pub mod wheels;
 pub mod carvol;
 pub mod smoke;
+pub mod assists;
+pub mod abs_probe;
 pub mod enginesnd;
 mod engine_sounds;
 mod speedcheck;
@@ -63,6 +65,7 @@ natives! {
     PLAYER_PED_ID = "PLAYER_PED_ID", 0x6471_F11F_F69D_8A77, 0x450_4480;
     GET_ENTITY_MODEL = "GET_ENTITY_MODEL", 0x6DEF_2C9A_2589_560C, 0x3C0_A460;
     GET_ENTITY_SPEED = "GET_ENTITY_SPEED", 0x5ACC_207E_0494_5AEF, 0x3C0_A900;
+    GET_VEHICLE_CONTROL_INPUT = "VI_GET_VEHICLE_CONTROL_INPUT", 0x2FB1_02F5_2A8C_C950, 0x382_6A10;
     // The tune's (larp_hle::vehmenu): handler places checked against the ids in the image.
     GET_VEHICLE_PED_IS_USING = "GET_VEHICLE_PED_IS_USING", 0xE5D1_5782_9F6B_52FE, 0x4BF_5050;
     IS_PED_SITTING_IN_ANY_VEHICLE = "IS_PED_SITTING_IN_ANY_VEHICLE", 0x1246_0107_7D95_5A79, 0x4BF_6260;
@@ -604,6 +607,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             return give_up(&format!("{} is not where 1.0.2.1 has it", n.name));
         }
     }
+    assists::check(base, size);
     let at = base + PLAYER_PED_ID.rva;
     // SAFETY: inside the mapped image (checked above).
     let head = unsafe { std::slice::from_raw_parts(at as *const u8, PLAYER_PED_ID_PROLOGUE.len()) };
@@ -666,6 +670,8 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     unsafe { handling::install_gearbox_hook(base, size) };
     // SAFETY: as above.
     unsafe { handling::check_live(base, size) };
+    // SAFETY: the image checked above.
+    unsafe { abs_probe::install_hook(base, size) };
     let mut vis = 0u32;
     for (i, n) in VISIBILITY_NATIVES.iter().enumerate() {
         // SAFETY: inside the mapped image (checked above).
@@ -738,6 +744,11 @@ pub fn vehicle_model() -> Option<u64> {
 }
 
 /// Whether the player sits in a vehicle (as the idle look last saw).
+/// Whether the native ABS is currently clamping a wheel's brake force (the HUD's ABS badge).
+pub fn abs_active() -> bool {
+    abs_probe::active()
+}
+
 pub fn in_vehicle() -> bool {
     IN_CAR.load(Ordering::Relaxed)
 }
@@ -793,9 +804,11 @@ fn apply_tune(v: Entity) {
     // The top speed modifier is a percentage of the vehicle's own.
     let percent = if base > 0.0 { tune.top_speed_add / base * 100.0 } else { 0.0 };
     let [a, b] = v.0;
-    let power = (before.power != tune.power).then(|| call(SET_VEHICLE_CHEAT_POWER_INCREASE, &[a, b, f(tune.power)]).is_ok());
+    // Engine power is written by the assists' fast tick, the single writer of
+    // SET_VEHICLE_CHEAT_POWER_INCREASE: it composes the tune with traction control, and that native
+    // takes an increase over stock (0.0 = 1x), not a multiplier.
     let top = (before.top_speed_add != tune.top_speed_add).then(|| call(MODIFY_VEHICLE_TOP_SPEED, &[a, b, f(percent)]).is_ok());
-    tracing::info!(power = tune.power, top_speed_add_mps = tune.top_speed_add, percent, power_set = ?power, top_set = ?top, "vehicle menu: tune applied");
+    tracing::info!(power = tune.power, top_speed_add_mps = tune.top_speed_add, percent, top_set = ?top, "vehicle menu: tune applied");
 }
 
 /// The player's vehicle, while it sits in one: the game must say both that the player sits in a vehicle
@@ -840,6 +853,20 @@ static SPEED_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 pub(crate) fn since_epoch_ms() -> i64 {
     SPEED_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as i64
+}
+
+/// The engine power multiplier the tuning menu asked for (1.0 stock).
+pub(super) fn tune_power() -> f32 {
+    TUNE.lock().unwrap_or_else(|e| e.into_inner()).0.power
+}
+
+/// The same, once the tune has held still for [`TUNE_SETTLE`] (None while a held slider is still
+/// changing it): what the assists' fast tick applies to the engine.
+pub(super) fn tune_power_settled() -> Option<f32> {
+    if TUNE_AT.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < TUNE_SETTLE) {
+        return None;
+    }
+    Some(tune_power())
 }
 
 /// The player's vehicle's speed, m/s, read in the last half second (none on foot).
@@ -1301,6 +1328,7 @@ fn publish_visibility(now_ms: i64) -> bool {
         for &hash in &active {
             labels.push(format!("组件: {}", hud_component_label(hash)));
         }
+        labels.extend(abs_probe::hud_lines());
         crate::scene_debug::publish_scene(labels);
     }
     #[cfg(feature = "debug")]
@@ -1569,9 +1597,11 @@ fn idle_look() {
         VIS_RESUME_AT.store(0, Ordering::Relaxed);
         handling::leave();
         speedcheck::leave();
+        assists::set_car(None);
         *ENTERED.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // The scene checks read the game's HUD and are only run in a car: on foot they were
         // measured at 60 ms a tick while the game was loading/driving its own UI.
+        abs_probe::tick(None);
         #[cfg(feature = "debug")]
         crate::scene_debug::publish_scene(Vec::new());
         crate::ui_reserve::tick(now_ms);
@@ -1602,6 +1632,7 @@ fn idle_look() {
     // it, one a look. The whole lot in one tick stalled the script thread for about 250 ms and left a 208 ms
     // gap in the presents, every time a car was entered (2026-12-22).
     if !settled(v, now) {
+        assists::set_car(None);
         #[cfg(feature = "debug")]
         {
             let steps = [tune, 0, 0, 0, 0, 0];
@@ -1611,6 +1642,8 @@ fn idle_look() {
         }
         return;
     }
+    let car_ptr = handling::vehicle_ptr(v);
+    assists::set_car(car_ptr.map(|p| (v, p)));
     // The speedometer's snapshot: live engine / gearbox readings, and the scene checks for the
     // top-right readout.
     #[cfg(feature = "debug")]
@@ -1623,6 +1656,7 @@ fn idle_look() {
     }
     #[cfg(feature = "debug")]
     let live_us = live_at.elapsed().as_micros() as u64;
+    abs_probe::tick(handling::vehicle_ptr(v));
     #[cfg(feature = "debug")]
     let vis_at = Instant::now();
     publish_visibility(now_ms);
@@ -1651,7 +1685,7 @@ fn idle_look() {
     let carvol = at.elapsed().as_micros() as u64;
     #[cfg(feature = "debug")]
     let at = Instant::now();
-    let ptr = (smoke::level() > 0 || enginesnd::active()).then(|| handling::vehicle_ptr(v)).flatten();
+    let ptr = (smoke::level() > 0 || enginesnd::active()).then_some(car_ptr).flatten();
     smoke::tick(Some(v), ptr);
     enginesnd::tick(Some(v), ptr);
     #[cfg(feature = "debug")]
@@ -1681,6 +1715,7 @@ fn veh_tick() {
     #[cfg(feature = "debug")]
     let at = Instant::now();
     carvol::pulse();
+    assists::fast_tick();
     #[cfg(feature = "debug")]
     PULSE_WORST.fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
     idle();

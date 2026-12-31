@@ -38,6 +38,7 @@ pub fn take_look_cost() -> (u64, u64, u64) {
 enum Group {
     General,
     Speedometer,
+    Assists,
     DriveGrip,
     TireGrip,
     Width,
@@ -75,6 +76,11 @@ enum Row {
     SpeedoOffsetX,
     SpeedoOffsetY,
     SpeedoSize,
+    TcrEnabled,
+    TcrSlip,
+    TcrCut,
+    LcEnabled,
+    LcRpm,
 }
 
 /// The forward gears the car has, or 8 while its gearbox has not been read yet.
@@ -186,6 +192,12 @@ fn rows() -> Vec<(Row, Option<&'static str>)> {
         (Row::SpeedoOffsetX, None),
         (Row::SpeedoOffsetY, None),
         (Row::SpeedoSize, None),
+        (Row::Group(Group::Assists), None),
+        (Row::TcrEnabled, None),
+        (Row::TcrSlip, None),
+        (Row::TcrCut, None),
+        (Row::LcEnabled, None),
+        (Row::LcRpm, None),
     ]);
     r
 }
@@ -199,6 +211,7 @@ fn group_name(g: Group) -> &'static str {
     match g {
         Group::General => t.group_general,
         Group::Speedometer => t.group_speedometer,
+        Group::Assists => t.group_assists,
         Group::DriveGrip => t.h_drive_grip,
         Group::TireGrip => t.group_grip,
         Group::Width => t.w_width,
@@ -721,6 +734,26 @@ fn act_on(m: &mut Menu, act: u32) {
         crate::horizon_tune::step_speedo_size(act & RIGHT != 0);
         return;
     }
+    if row == Some(Row::TcrEnabled) && act & (LEFT | RIGHT) != 0 {
+        crate::horizon_tune::set_tcr_enabled(act & RIGHT != 0);
+        return;
+    }
+    if row == Some(Row::TcrSlip) && act & (LEFT | RIGHT) != 0 {
+        crate::horizon_tune::step_tcr_slip(act & RIGHT != 0);
+        return;
+    }
+    if row == Some(Row::TcrCut) && act & (LEFT | RIGHT) != 0 {
+        crate::horizon_tune::step_tcr_cut(act & RIGHT != 0);
+        return;
+    }
+    if row == Some(Row::LcEnabled) && act & (LEFT | RIGHT) != 0 {
+        crate::horizon_tune::set_lc_enabled(act & RIGHT != 0);
+        return;
+    }
+    if row == Some(Row::LcRpm) && act & (LEFT | RIGHT) != 0 {
+        crate::horizon_tune::step_lc_rpm(act & RIGHT != 0);
+        return;
+    }
     // Left / Right on a tune row change it.
     if let Some(Row::Handling(h)) = row
         && act & (LEFT | RIGHT) != 0
@@ -944,6 +977,44 @@ fn row_of(i: usize, setup: &crate::horizon_tune::Setup) -> (String, Right) {
                     format!("{pct}%"),
                     pct != 100,
                     share(pct as f32, crate::speedo::SIZE_MIN as f32, crate::speedo::SIZE_MAX as f32),
+                ),
+            )
+        }
+        Row::TcrEnabled => (t.row_tcr.to_owned(), Right::Switch(crate::bench_route::assists::tcr_enabled())),
+        Row::TcrSlip => {
+            use crate::bench_route::assists as a;
+            let pct = a::tcr_slip_percent();
+            (
+                t.row_tcr_slip.to_owned(),
+                Right::Tune(
+                    format!("{pct}%"),
+                    pct != a::TCR_SLIP_DEFAULT,
+                    share(pct as f32, a::TCR_SLIP_MIN as f32, a::TCR_SLIP_MAX as f32),
+                ),
+            )
+        }
+        Row::TcrCut => {
+            use crate::bench_route::assists as a;
+            let pct = a::tcr_cut_percent();
+            (
+                t.row_tcr_cut.to_owned(),
+                Right::Tune(
+                    format!("{pct}%"),
+                    pct != a::TCR_CUT_DEFAULT,
+                    share(pct as f32, a::TCR_CUT_MIN as f32, a::TCR_CUT_MAX as f32),
+                ),
+            )
+        }
+        Row::LcEnabled => (t.row_lc.to_owned(), Right::Switch(crate::bench_route::assists::lc_enabled())),
+        Row::LcRpm => {
+            use crate::bench_route::assists as a;
+            let pct = a::lc_rpm_percent();
+            (
+                t.row_lc_rpm.to_owned(),
+                Right::Tune(
+                    format!("{pct}%"),
+                    pct != a::LC_RPM_DEFAULT,
+                    share(pct as f32, a::LC_RPM_MIN as f32, a::LC_RPM_MAX as f32),
                 ),
             )
         }

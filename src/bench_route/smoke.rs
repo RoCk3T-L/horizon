@@ -119,7 +119,7 @@ unsafe extern "system" fn float_ret(args: *const [usize; 2], _: usize) -> u64 {
     }
 }
 
-fn slip(w: u64) -> Option<f32> {
+pub(super) fn slip(w: u64) -> Option<f32> {
     let args = [base() + WHEEL_SLIP, (w + 0xae0) as usize];
     // SAFETY: the game's read-only slip getter (wheel+0xae0) under the guard; `args` lives across the call.
     let r = unsafe { guarded(float_ret as *const () as usize, &args as *const [usize; 2] as usize, 0) }.ok()?;

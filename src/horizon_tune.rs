@@ -162,6 +162,22 @@ fn load() -> State {
             if let Ok(size) = v.trim().parse::<u32>() {
                 crate::speedo::set_size_percent(size);
             }
+        } else if let Some(v) = line.strip_prefix("tcr=") {
+            crate::bench_route::assists::set_tcr_enabled(v.trim() == "1" || v.trim() == "true");
+        } else if let Some(v) = line.strip_prefix("tcr_slip=") {
+            if let Ok(n) = v.trim().parse::<u32>() {
+                crate::bench_route::assists::set_tcr_slip_percent(n);
+            }
+        } else if let Some(v) = line.strip_prefix("tcr_cut=") {
+            if let Ok(n) = v.trim().parse::<u32>() {
+                crate::bench_route::assists::set_tcr_cut_percent(n);
+            }
+        } else if let Some(v) = line.strip_prefix("lc=") {
+            crate::bench_route::assists::set_lc_enabled(v.trim() == "1" || v.trim() == "true");
+        } else if let Some(v) = line.strip_prefix("lc_rpm=") {
+            if let Ok(n) = v.trim().parse::<u32>() {
+                crate::bench_route::assists::set_lc_rpm_percent(n);
+            }
         } else if let Some(rest) = line.strip_prefix("car ") {
             let mut parts = rest.split_whitespace();
             let Some(model) = parts.next().and_then(parse_model) else { continue };
@@ -383,7 +399,7 @@ fn write(st: &State) {
     let Some(path) = path() else { return };
     let mut out = String::from("# HORIZON saved tunes: one car model a line (hp: engine power asked; top: mph added)\n");
     out += &format!(
-        "autoload={}\nautosave={}\nsmoke={}\nlang={}\nspeedo={}\nspeedo_x={}\nspeedo_y={}\nspeedo_size={}\n",
+        "autoload={}\nautosave={}\nsmoke={}\nlang={}\nspeedo={}\nspeedo_x={}\nspeedo_y={}\nspeedo_size={}\ntcr={}\ntcr_slip={}\ntcr_cut={}\nlc={}\nlc_rpm={}\n",
         u8::from(st.autoload),
         u8::from(st.autosave),
         crate::bench_route::smoke::level(),
@@ -391,7 +407,12 @@ fn write(st: &State) {
         crate::speedo::style().code(),
         crate::speedo::offset_x(),
         crate::speedo::offset_y(),
-        crate::speedo::size_percent()
+        crate::speedo::size_percent(),
+        u8::from(crate::bench_route::assists::tcr_enabled()),
+        crate::bench_route::assists::tcr_slip_percent(),
+        crate::bench_route::assists::tcr_cut_percent(),
+        u8::from(crate::bench_route::assists::lc_enabled()),
+        crate::bench_route::assists::lc_rpm_percent()
     );
     for (model, s) in &st.saved {
         out += &format!("car {model:#018x} {} # {}\n", setup_fields(s), car_name(*model));
@@ -879,6 +900,51 @@ pub fn step_speedo_size(up: bool) {
         crate::speedo::step_size(up);
         st.dirty = true;
         st.dirty_at = Some(Instant::now());
+    });
+}
+
+fn mark_settings(st: &mut State) {
+    st.dirty = true;
+    st.dirty_at = Some(Instant::now());
+}
+
+/// Turns traction control on or off, and keeps it in the tunes file.
+pub fn set_tcr_enabled(on: bool) {
+    with(|st| {
+        crate::bench_route::assists::set_tcr_enabled(on);
+        mark_settings(st);
+    });
+}
+
+/// Steps the traction control slip limit, and keeps it in the tunes file.
+pub fn step_tcr_slip(up: bool) {
+    with(|st| {
+        crate::bench_route::assists::step_tcr_slip(up);
+        mark_settings(st);
+    });
+}
+
+/// Steps the traction control power cut, and keeps it in the tunes file.
+pub fn step_tcr_cut(up: bool) {
+    with(|st| {
+        crate::bench_route::assists::step_tcr_cut(up);
+        mark_settings(st);
+    });
+}
+
+/// Turns launch control on or off, and keeps it in the tunes file.
+pub fn set_lc_enabled(on: bool) {
+    with(|st| {
+        crate::bench_route::assists::set_lc_enabled(on);
+        mark_settings(st);
+    });
+}
+
+/// Steps the launch control target RPM, and keeps it in the tunes file.
+pub fn step_lc_rpm(up: bool) {
+    with(|st| {
+        crate::bench_route::assists::step_lc_rpm(up);
+        mark_settings(st);
     });
 }
 

@@ -48,7 +48,8 @@ fn log_now(now: i64) {
 pub fn frame() {
     let mut lines = combined();
     lines.truncate(MAX_LINES);
-    let key = lines.join("\n");
+    let (dots_visible, dot_bits) = crate::bench_route::abs_probe::dots();
+    let key = format!("{}\n{dots_visible}\n{dot_bits:x}", lines.join("\n"));
     {
         let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
         if *drawn == key && SHOWN.load(Ordering::Relaxed) {
@@ -56,13 +57,13 @@ pub fn frame() {
         }
         *drawn = key;
     }
-    if lines.is_empty() {
+    if lines.is_empty() && !dots_visible {
         if SHOWN.swap(false, Ordering::Relaxed) {
             crate::fui::hide(Slot::Debug);
         }
         return;
     }
-    let mut items = Vec::with_capacity(lines.len() * 2);
+    let mut items = Vec::with_capacity(lines.len() * 2 + 12);
     let mut y = 0.0f32;
     for line in &lines {
         let w = crate::fui::measure(Face::Text, SIZE, line);
@@ -85,6 +86,37 @@ pub fn frame() {
             text: line.clone(),
         });
         y += LINE_H;
+    }
+    if dots_visible {
+        let y_row = y + 8.0;
+        let cell_w = 46.0f32;
+        let labels = crate::bench_route::abs_probe::DOT_LABELS;
+        let total_w = cell_w * labels.len() as f32;
+        for (i, label) in labels.iter().enumerate() {
+            let center_x = -total_w + i as f32 * cell_w + cell_w / 2.0;
+            let lit = dot_bits & (1 << i) != 0;
+            let colour = if lit { [1.0, 0.55, 0.1, 1.0] } else { [0.35, 0.35, 0.35, 0.55] };
+            items.push(Item::Ring {
+                x: center_x - 6.5,
+                y: y_row,
+                size: 13.0,
+                inner: 0.0,
+                outer: 1.0,
+                glow: if lit { 0.45 } else { 0.0 },
+                strength: 1.0,
+                colour,
+                glow_colour: [1.0, 0.55, 0.1, 1.0],
+            });
+            items.push(Item::Text {
+                x: center_x,
+                y: y_row + 22.0,
+                size: 10.0,
+                face: Face::Text,
+                align: Align::Centre,
+                colour: if lit { [1.0, 0.94, 0.45, 1.0] } else { [0.65, 0.65, 0.65, 0.85] },
+                text: (*label).to_owned(),
+            });
+        }
     }
     crate::fui::show(
         Slot::Debug,

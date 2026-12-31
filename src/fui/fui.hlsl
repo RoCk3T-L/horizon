@@ -37,6 +37,7 @@ V vs(uint vid : SV_VertexID, uint iid : SV_InstanceID)
 {
     float4 rect = load4(iid, 0);
     float4 extra = load4(iid, 4);
+    float4 prm = load4(iid, 5);
     float slant = extra.x;
     // Two triangles over the box widened by a pixel each way and by the slant.
     uint corner = (0xda4u >> (vid * 2)) & 3u; // corners 0, 1, 2, 2, 1, 3 (bit 0 right, bit 1 down)
@@ -44,6 +45,13 @@ V vs(uint vid : SV_VertexID, uint iid : SV_InstanceID)
     float x0 = rect.x - 1.0 + min(slant, 0.0);
     float x1 = rect.x + rect.z + 1.0 + max(slant, 0.0);
     float2 p = float2(lerp(x0, x1, c.x), lerp(rect.y - 1.0, rect.y + rect.w + 1.0, c.y));
+    // Rotated text carries its angle in extra.y and its pivot in prm.xy.
+    if (extra.y != 0.0)
+    {
+        float2 d = p - prm.xy;
+        float ca = cos(extra.y), sa = sin(extra.y);
+        p = prm.xy + float2(d.x * ca - d.y * sa, d.x * sa + d.y * ca);
+    }
     V o;
     o.position = float4(p / target * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
     o.item = iid;
@@ -313,15 +321,56 @@ float4 ringMaterial(float2 p, float4 rect, float4 top, float4 bottom, float4 prm
     return float4(rgb, a);
 }
 
+// A wedge (annular sector): fill when extra.x == 0 (top at the outer radius, bottom at the inner),
+// or an outline of extra.x pixels when extra.x > 0.
+float4 wedgeMaterial(float2 p, float4 rect, float4 top, float4 bottom, float4 extra, float4 prm)
+{
+    float2 uv = (p - rect.xy) / rect.zw;
+    float2 q = (uv * 2.0) - 1.0;
+    float r = length(q);
+    float ang = nativeAtan2(q.y, q.x);
+    float inner = prm.x, outer = prm.y, a0 = prm.z, a1 = prm.w;
+    float aaR = max(length(float2(ddx(r), ddy(r))), 1e-5);
+    float aaA = max(length(float2(ddx(ang), ddy(ang))), 1e-5);
+    float radialMask = smoothstep(inner - aaR, inner + aaR, r) * (1.0 - smoothstep(outer - aaR, outer + aaR, r));
+    float angularMask = smoothstep(a0 - aaA, a0 + aaA, ang) * (1.0 - smoothstep(a1 - aaA, a1 + aaA, ang));
+    float mask = radialMask * angularMask;
+    float border = extra.x / max(rect.z * 0.5, 1e-3);
+    if (border > 0.0)
+    {
+        float outerBand = smoothstep(outer - border - aaR, outer - border + aaR, r) * (1.0 - smoothstep(outer - aaR, outer + aaR, r));
+        float dA = min(ang - a0, a1 - ang);
+        float sideT = border / max(r, 1e-3);
+        float sideBand = 1.0 - smoothstep(sideT - aaA, sideT + aaA, dA);
+        float sideFade = smoothstep(inner + (outer - inner) * 0.35, outer, r);
+        float bm = max(outerBand, sideBand * sideFade * 0.72) * angularMask * radialMask;
+        float alpha = top.a * bm;
+        return float4(top.rgb * alpha, alpha);
+    }
+    // The reference fill reaches full strength around 76% of the radial span, then stays flat.
+    float g = saturate((r - inner) / max((outer - inner) * 0.76, 1e-3));
+    float4 c = lerp(bottom, top, g);
+    float alpha = c.a * mask;
+    return float4(c.rgb * alpha, alpha);
+}
+
 float4 ps(V v) : SV_Target
 {
     float4 rect = load4(v.item, 0);
     float4 cell = load4(v.item, 1);
     float4 top = load4(v.item, 2);
     float4 bottom = load4(v.item, 3);
-    float slant = load4(v.item, 4).x;
+    float4 extra = load4(v.item, 4);
+    float slant = extra.x;
     float4 prm = load4(v.item, 5);
     float2 p = v.position.xy;
+    // Undo a rotated text item's rotation so the glyph lookup uses its unrotated box.
+    if (extra.y != 0.0)
+    {
+        float2 d = p - prm.xy;
+        float ca = cos(extra.y), sa = sin(extra.y);
+        p = prm.xy + float2(d.x * ca + d.y * sa, -d.x * sa + d.y * ca);
+    }
 
     float4 col;
     if (cell.z == -1.0)
@@ -339,6 +388,10 @@ float4 ps(V v) : SV_Target
     else if (cell.z == -4.0)
     {
         col = ringMaterial(p, rect, top, bottom, prm);
+    }
+    else if (cell.z == -5.0)
+    {
+        col = wedgeMaterial(p, rect, top, bottom, extra, prm);
     }
     else
     {

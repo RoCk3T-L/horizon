@@ -41,6 +41,10 @@ pub enum Face {
     /// Condensed oblique: the speedometer's HUD digits and letters (Archivo Italic, with the 1 and
     /// 4 from Noto Sans Italic).
     Hud,
+    /// Upright bold: the analogue speedometer's assist badges (Archivo Bold).
+    Assist,
+    /// Bolder condensed oblique: the digital speedometer's assist labels (Archivo Italic).
+    AssistItalic,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +64,8 @@ pub enum Item {
     Text { x: f32, y: f32, size: f32, face: Face, align: Align, colour: [f32; 4], text: String },
     /// Text as [`Item::Text`], squeezed horizontally by `squeeze` (the HUD's tall condensed digits).
     TextFit { x: f32, y: f32, size: f32, face: Face, align: Align, colour: [f32; 4], text: String, squeeze: f32 },
+    /// Text as [`Item::TextFit`], rotated by `angle` degrees clockwise around its centre.
+    TextRot { x: f32, y: f32, size: f32, face: Face, align: Align, colour: [f32; 4], text: String, squeeze: f32, angle: f32 },
     /// The analogue tachometer material (segmented ring, notches, redline arc, radial shade) over a square box.
     AnalogGauge { x: f32, y: f32, size: f32, redline: f32, dash: f32, opacity: f32 },
     /// The analogue needle material over a square box centred on the dial; `angle` radians clockwise.
@@ -68,6 +74,10 @@ pub enum Item {
     DigitalGauge { x: f32, y: f32, w: f32, h: f32, current: f32, redline: f32, opacity: f32 },
     /// An anti-aliased ring with an optional soft glow over a square box; radii are 0..1 of half the box.
     Ring { x: f32, y: f32, size: f32, inner: f32, outer: f32, glow: f32, strength: f32, colour: [f32; 4], glow_colour: [f32; 4] },
+    /// An anti-aliased annular sector over a square box (centre at the box centre); radii are 0..1 of
+    /// half the box, angles in degrees clockwise from the +x axis. `border` > 0 draws an outline of
+    /// that thickness (units) instead of a fill.
+    Wedge { x: f32, y: f32, size: f32, inner: f32, outer: f32, a0: f32, a1: f32, top: [f32; 4], bottom: [f32; 4], border: f32 },
 }
 
 /// What a client shows: items around an anchor point (shares of the output's width and height), their
@@ -140,10 +150,14 @@ pub fn fade(layer: &mut Layer, a: f32) {
                 dim(top);
                 dim(bottom);
             }
-            Item::Text { colour, .. } | Item::TextFit { colour, .. } => dim(colour),
+            Item::Text { colour, .. } | Item::TextFit { colour, .. } | Item::TextRot { colour, .. } => dim(colour),
             Item::Ring { colour, glow_colour, .. } => {
                 dim(colour);
                 dim(glow_colour);
+            }
+            Item::Wedge { top, bottom, .. } => {
+                dim(top);
+                dim(bottom);
             }
             Item::AnalogGauge { opacity, .. }
             | Item::AnalogNeedle { opacity, .. }
@@ -243,6 +257,46 @@ fn items(layer: &Layer, size: [u32; 2], out: &mut Vec<[f32; 24]>) {
                     pen += g.advance * sx;
                 }
             }
+            Item::TextRot { x, y, size: em, face, align, colour, text, squeeze, angle } => {
+                let scale = em * k / EM[*face as usize];
+                let sx = scale * squeeze.max(0.05);
+                let width = measure(*face, *em, text) * k * squeeze.max(0.05);
+                let mut pen = ax + x * k - match align {
+                    Align::Left => 0.0,
+                    Align::Centre => width / 2.0,
+                    Align::Right => width,
+                };
+                let base = ay + y * k;
+                let pivot = match align {
+                    Align::Left => ax + x * k + width / 2.0,
+                    Align::Centre => ax + x * k,
+                    Align::Right => ax + x * k - width / 2.0,
+                };
+                let pivot_y = base - 0.36 * em * k;
+                let angle = angle.to_radians();
+                for c in text.chars() {
+                    let g = glyph(*face, c);
+                    let [gx, gy, gw, gh] = g.cell;
+                    let [left, top] = g.offset;
+                    if gw > 0 {
+                        let mut v = [0f32; 24];
+                        v[..4].copy_from_slice(&[
+                            pen + left * sx,
+                            base + top * scale,
+                            f32::from(gw) * sx,
+                            f32::from(gh) * scale,
+                        ]);
+                        v[4..8].copy_from_slice(&[f32::from(gx), f32::from(gy), f32::from(gw), f32::from(gh)]);
+                        v[8..12].copy_from_slice(colour);
+                        v[12..16].copy_from_slice(colour);
+                        v[17] = angle;
+                        v[20] = pivot;
+                        v[21] = pivot_y;
+                        out.push(v);
+                    }
+                    pen += g.advance * sx;
+                }
+            }
             Item::AnalogGauge { x, y, size: s, redline, dash, opacity } => {
                 let mut v = [0f32; 24];
                 v[..4].copy_from_slice(&[ax + x * k, ay + y * k, s * k, s * k]);
@@ -268,6 +322,16 @@ fn items(layer: &Layer, size: [u32; 2], out: &mut Vec<[f32; 24]>) {
                 v[8..12].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
                 v[12..16].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
                 v[20..24].copy_from_slice(&[*current, *redline, *opacity, 0.0]);
+                out.push(v);
+            }
+            Item::Wedge { x, y, size: s, inner, outer, a0, a1, top, bottom, border } => {
+                let mut v = [0f32; 24];
+                v[..4].copy_from_slice(&[ax + x * k, ay + y * k, s * k, s * k]);
+                v[6] = -5.0;
+                v[8..12].copy_from_slice(top);
+                v[12..16].copy_from_slice(bottom);
+                v[16] = border * k;
+                v[20..24].copy_from_slice(&[*inner, *outer, a0.to_radians(), a1.to_radians()]);
                 out.push(v);
             }
             Item::Ring { x, y, size: s, inner, outer, glow, strength, colour, glow_colour } => {
